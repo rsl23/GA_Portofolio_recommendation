@@ -12,6 +12,7 @@ from src.backend.services.api_pluang import fetch_api_pluang_fundamentals, parse
 from src.backend.services.api_tradingview import fetch_api_tradingview_fundamentals, parse_tradingview_fundamentals
 from src.backend.models.database import SessionLocal
 from src.backend.models.stock_universe import StockUniverse
+from src.preprocessing.historical_fundamentals import fundamental_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -611,94 +612,9 @@ def load_backtest_data(date_ref: date):
 
     fy, fq = get_fiscal_period(date_ref)
     period_str = f"Q{fq} {fy}"
-
-    def _period_key(s: str):
-        q, y = s.split()
-        return (int(y), int(q[1:]))
-
-    target_key = (fy, fq)
-    df_fq_keys = df_fq['Fiscal_Period'].map(_period_key)
-    mask_past = df_fq_keys <= target_key
-
-    # Data periode terpilih saja (untuk ROE, DER, dll.)
-    df_p = df_fq[(df_fq['Fiscal_Period'] == period_str) & df_fq['Ticker'].isin(tickers_valid)]
-    piv = df_p.pivot_table(index='Ticker', columns='Metric', values='Value', aggfunc='last')
-
-    # --- EPS TTM: jumlahkan 12 bulan EPS terakhir (termasuk periode terpilih) ---
-    # Menangani dua gaya pelaporan:
-    #   a) Kuartalan   : Q1-Q4 tersedia -> tiap kuartal meng-cover 1 periode.
-    #   b) Hanya Q4/annual : bila ticker TIDAK punya Q1-Q3 pada tahun yang sama,
-    #      nilai Q4 dianggap EPS setahun penuh dan meng-cover 4 periode sekaligus
-    #      (sehingga tidak terjadi penghitungan ganda, dan window tetap 12 bulan).
-    df_eps = df_fq[mask_past & df_fq['Ticker'].isin(tickers_valid) &
-                   (df_fq['Metric'] == 'EPS (Quarter)')].copy()
-    df_eps['_key'] = df_fq_keys[mask_past].reindex(df_eps.index)
-
-    def _prev_quarter(key: tuple[int, int]) -> tuple[int, int]:
-        y, q = key
-        return (y, q - 1) if q > 1 else (y - 1, 4)
-
-    eps_dict = {}
-    for tkr, grp in df_eps.groupby('Ticker'):
-        eps_dict[tkr] = dict(zip(grp['_key'], grp['Value']))
-
-    eps_rows = {}
-    for tkr, kv in eps_dict.items():
-        # Tahun bergaya annual: punya Q4, tapi tidak ada satu pun Q1/Q2/Q3 tahun itu
-        annual_years = {
-            y for (y, q) in kv
-            if q == 4 and not any((y, qq) in kv for qq in (1, 2, 3))
-        }
-        ttm = 0.0
-        counted = 0
-        cur = target_key
-        while counted < 4:
-            if cur not in kv:
-                cur = _prev_quarter(cur)
-                counted += 1
-                continue
-            y, q = cur
-            ttm += float(kv[cur])
-            if q == 4 and y in annual_years:
-                counted += 4            # Q4 annual meng-cover setahun penuh
-                cur = (y - 1, 4)
-            else:
-                counted += 1
-                cur = _prev_quarter(cur)
-        eps_rows[tkr] = ttm
-
-    eps = pd.Series(eps_rows, name='Value')
-    eps.index.name = 'Ticker'
-
-    # ROE & DER tetap memakai kuartal terpilih saja
-    roe = piv.get('Return on Equity (Quarter)')
-    total_debt = piv.get('Total Debt (Quarter)')
-    total_equity_q = piv.get('Total Equity (Quarter)')
-    total_equity_non_q = piv.get('Total Equity')
-
-    if total_equity_q is None:
-        total_equity = total_equity_non_q
-    elif total_equity_non_q is None:
-        total_equity = total_equity_q
-    else:
-        total_equity = total_equity_q.combine_first(total_equity_non_q)
-
-    # DER diskalakan x100 agar setara dengan 'debtToEquity' yfinance (persen),
-    # karena filter yang dipakai adalah DER < 200.
-    der = (total_debt / total_equity).replace([float('inf'), float('-inf')], None)
-    
-    # Share Outstanding: periode terpilih dulu; jika kosong, pakai periode
-    # terbaru yang tersedia SEBELUM tanggal backtest (papan market cap).
-    shares = piv.get('Share Outstanding')
-
-    df_past = df_fq[mask_past & df_fq['Ticker'].isin(tickers_valid) &
-                    (df_fq['Metric'] == 'Share Outstanding')].copy()
-    df_past['_key'] = df_fq_keys[mask_past].reindex(df_past.index)
-    shares_latest = df_past.sort_values('_key').groupby('Ticker')['Value'].last()
-    if shares is None:
-        shares = shares_latest
-    else:
-        shares = shares.fillna(shares_latest)
+    snapshot = fundamental_snapshot(df_fq, sorted(tickers_valid), fy, fq, as_of=date_ref)
+    eps, roe, der = snapshot["EPS"], snapshot["ROE"], snapshot["DER"]
+    shares = snapshot["ListedShares"]
 
     # --- Rakit df_summary & df_fund dengan index 'Kode' ---
     df_summary = pd.DataFrame({
