@@ -49,6 +49,7 @@ from src.gaengine.market_data import MarketData
 from src.gaengine.progress import report_progress
 from src.gaengine.market_stress import load_market_stress
 from src.preprocessing.stock_filtering import get_fiscal_period, run_live_preprocessing
+from src.preprocessing.historical_fundamentals import fundamental_snapshot
 
 env_path = Path('.') / '.env'
 load_dotenv(dotenv_path=env_path)
@@ -447,14 +448,15 @@ def _load_bi_rate_history(date_ref: date) -> Optional[float]:
 def _load_dividend_yields(
     codes: List[str],
     date_ref: date,
-    prices: pd.Series
+    prices: pd.Series,
+    *, dividend_file=None,
 ) -> Dict[str, float]:
 
     logger.info("_load_dividend_yields: n_codes=%d, window 1 tahun (%s .. %s), "
                 "contoh prices=%s",
                 len(codes), date_ref - timedelta(days=365), date_ref,
                 _probe_series(prices))
-    df = pd.read_excel(DIVIDEND_FILE)
+    df = pd.read_excel(DIVIDEND_FILE if dividend_file is None else dividend_file)
 
     df["Ex_Dividend_Date"] = pd.to_datetime(
         df["Ex_Dividend_Date"],
@@ -630,10 +632,9 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
         df_fq = pd.read_parquet(FUND_FILE)
         fy, fq = get_fiscal_period(date_ref)
         period_str = f"Q{fq} {fy}"
-        df_p = df_fq[(df_fq["Fiscal_Period"] == period_str) & df_fq["Ticker"].isin(codes)]
-        piv = df_p.pivot_table(index="Ticker", columns="Metric", values="Value", aggfunc="last")
-        per = _positive_or_nan(piv.get("PE Ratio (Quarter)"))
-        pbv = _positive_or_nan(piv.get("Price to Book Value (Quarter)"))
+        snapshot = fundamental_snapshot(df_fq, codes, fy, fq, as_of=date_ref)
+        per = _positive_or_nan(snapshot["PER"])
+        pbv = _positive_or_nan(snapshot["PBV"])
         print(f"[DataLoader] Fundamental backtest: periode fiskal {period_str}.")
         logger.info("[BACKTEST] fundamental periode %s | PER: %s | PBV: %s",
                     period_str, _probe_series(per), _probe_series(pbv))
@@ -856,14 +857,22 @@ def _provide_live_data(as_of: Optional[date] = None):
 # ======================================================================
 # PERAKITAN BERSAMA (SATU KODE UNTUK LIVE & BACKTEST)
 # ======================================================================
-def _normalize_metrics(metrics: np.ndarray) -> np.ndarray:
+def _normalize_metrics(metrics: np.ndarray, *, reference_metrics=None) -> np.ndarray:
     """Min-Max normalise each metric to 0-1 respecting its direction, then
-    average per stock into a single composite fundamental score 0-1."""
+    average per stock into a single composite fundamental score 0-1.
+
+    Retained holdings can use the original BUY candidates as the reference;
+    adding them does not rescale or change the candidates' existing scores.
+    """
     n, m = metrics.shape
+    reference = metrics if reference_metrics is None else np.asarray(reference_metrics, dtype=float)
+    if reference.ndim != 2 or reference.shape[1] != m:
+        raise ValueError("Referensi normalisasi fundamental memiliki kolom yang berbeda.")
     composite = np.zeros(n)
     for j in range(m):
         col = metrics[:, j]
-        valid = col[~np.isnan(col)]
+        reference_col = reference[:, j]
+        valid = reference_col[np.isfinite(reference_col)]
         if valid.size == 0:
             sub = np.full(n, 0.5)
         else:

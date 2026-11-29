@@ -1,10 +1,13 @@
 """Retain screened-out holdings using as-of prices, without granting BUY rights."""
 from dataclasses import replace
+import logging
 import numpy as np
 import pandas as pd
 
 from .market_data import MarketData
 from .profile_policy import ProfileFeatures
+
+logger = logging.getLogger(__name__)
 
 
 class HeldHistoryUnavailableError(ValueError):
@@ -21,7 +24,8 @@ def extend_with_holdings(data,old_lots,history,sectors=None,*,allow_untraded_sig
     """
     outside=sorted(set(old_lots)-set(data.stock_codes))
     if not outside:
-        return replace(data,buy_eligible=np.ones(data.n_stocks,dtype=bool))
+        eligible = np.ones(data.n_stocks,dtype=bool) if data.buy_eligible is None else np.asarray(data.buy_eligible,dtype=bool).copy()
+        return replace(data,buy_eligible=eligible)
     if data.return_dates is None:
         raise ValueError('Tanggal return diperlukan untuk mempertahankan saham di luar filter.')
     days=pd.DatetimeIndex(data.return_dates)
@@ -64,7 +68,8 @@ def extend_with_holdings(data,old_lots,history,sectors=None,*,allow_untraded_sig
         benchmark_returns=data.benchmark_returns,
         held_history_diagnostics=data.held_history_diagnostics,
         eps_by_ticker=data.eps_by_ticker,
-        buy_eligible=np.r_[np.ones(data.n_stocks,dtype=bool),np.zeros(len(outside),dtype=bool)],
+        buy_eligible=np.r_[np.ones(data.n_stocks,dtype=bool) if data.buy_eligible is None else data.buy_eligible,
+                           np.zeros(len(outside),dtype=bool)],
         dividend_yields=(np.r_[data.dividend_yields,np.zeros(len(outside))] if data.dividend_yields is not None else None))
 
 
@@ -122,4 +127,58 @@ def load_held_universe(data,old_lots,data_dir,sector_map=None,*,allow_untraded_s
     history=bars.pivot_table(index='Date',columns='Ticker',values='Close',aggfunc='last')
     extended = extend_with_holdings(data,old_lots,history,sector_map,
                                     allow_untraded_signal=allow_untraded_signal)
+    extended = _load_historical_held_fundamentals(extended, data, outside, data_dir)
+    for code in outside:
+        index = extended.stock_codes.index(code)
+        notes[code].update(
+            fundamental_as_of=data.price_date.isoformat(),
+            fundamental_metrics_available=int(np.isfinite(extended.fundamental_metrics[index]).sum()),
+        )
     return replace(extended, held_history_diagnostics=notes)
+
+
+def _load_historical_held_fundamentals(extended, reference, outside, data_dir):
+    """Hydrate HOLD/REDUCE positions independently of the BUY universe.
+
+    Preserve candidate scores and BUY eligibility. New scores use the same
+    candidate min/max reference; missing metrics follow its neutral policy.
+    No current fundamentals, future reports or future dividends are substituted.
+    """
+    from src.preprocessing.historical_fundamentals import fundamental_snapshot
+    from src.preprocessing.stock_filtering import get_fiscal_period
+    from .data_loader import _load_dividend_yields, _normalize_metrics, _positive_or_nan
+
+    year, quarter = get_fiscal_period(extended.price_date)
+    try:
+        raw = pd.read_parquet(data_dir / 'fundamental_quarterly.parquet',
+                              filters=[('Ticker', 'in', outside)])
+        snapshot = fundamental_snapshot(raw, outside, year, quarter, as_of=extended.price_date)
+    except (OSError, ValueError, KeyError) as exc:
+        logger.warning('Fundamental historis posisi lama tidak tersedia pada %s: %s', extended.price_date, exc)
+        snapshot = pd.DataFrame(np.nan, index=outside, columns=['PER', 'PBV', 'ROE', 'DER', 'EPS'])
+    snapshot['PER'] = _positive_or_nan(snapshot['PER'])
+    snapshot['PBV'] = _positive_or_nan(snapshot['PBV'])
+    positions = [extended.stock_codes.index(code) for code in outside]
+    prices = pd.Series(extended.prices_per_lot[positions] / 100, index=outside)
+    try:
+        dividends = _load_dividend_yields(outside, extended.price_date, prices,
+                                          dividend_file=data_dir / 'dividend_events_20_tahun.xlsx')
+    except (OSError, ValueError, KeyError) as exc:
+        logger.warning('Dividen historis posisi lama tidak tersedia pada %s: %s', extended.price_date, exc)
+        dividends = {}
+    added_yields = np.array([dividends.get(code, np.nan) for code in outside], dtype=float)
+    added = np.column_stack([snapshot.loc[outside, ['PER', 'PBV', 'ROE', 'DER']].to_numpy(dtype=float), added_yields])
+    metrics = extended.fundamental_metrics.copy()
+    metrics[positions] = added
+    reference_metrics = reference.fundamental_metrics
+    if reference.buy_eligible is not None:
+        reference_metrics = reference_metrics[np.asarray(reference.buy_eligible, dtype=bool)]
+    scores = extended.fundamental_scores.copy()
+    scores[positions] = _normalize_metrics(added, reference_metrics=reference_metrics)
+    eps = dict(extended.eps_by_ticker or {})
+    eps.update({code: float(snapshot.at[code, 'EPS']) for code in outside})
+    yields = None if extended.dividend_yields is None else extended.dividend_yields.copy()
+    if yields is not None:
+        yields[positions] = added_yields
+    return replace(extended, fundamental_metrics=metrics, fundamental_scores=scores,
+                   eps_by_ticker=eps, dividend_yields=yields)
