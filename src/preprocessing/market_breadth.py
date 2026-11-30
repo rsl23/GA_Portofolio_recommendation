@@ -17,6 +17,7 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from src.preprocessing.historical_prices import historical_prices
 
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 STOCK_FILE = DATA_DIR / "Master_OHLCV_15Tahun.parquet"
@@ -193,11 +194,15 @@ def load_market_breadth(sessions: pd.DatetimeIndex, backtest: bool, *,
         if len(sessions) < ma_sessions or not universe:
             return calculate_breadth(_empty_history(), sessions, universe,
                 ma_sessions=ma_sessions, min_stocks=min_stocks, min_coverage=min_coverage)
-        history = (pd.read_parquet(STOCK_FILE, columns=["Date", "Ticker", "Close", "Volume"],
-                    filters=[("Date", ">=", sessions[0]), ("Date", "<=", sessions[-1])])
+        history = (historical_prices(STOCK_FILE).bars(
+                    tickers=universe, start=sessions[0], end=sessions[-1])
+                    .drop(columns="Close").rename(columns={"Analysis Close": "Close"})
                    if backtest else _live_stock_history(universe, sessions))
-        return calculate_breadth(history, sessions, universe,
+        values, details = calculate_breadth(history, sessions, universe,
             ma_sessions=ma_sessions, min_stocks=min_stocks, min_coverage=min_coverage)
+        if backtest:
+            details["price_rule"] = "split_consistent_Close; IHSG_sessions; no_forward_fill; positive_final_volume"
+        return values, details
     except Exception:
         logger.warning("Data breadth tidak tersedia untuk %s.", sessions[-1] if len(sessions) else "unknown")
         values, details = calculate_breadth(_empty_history(), sessions, universe,

@@ -13,6 +13,7 @@ from src.backend.services.api_tradingview import fetch_api_tradingview_fundament
 from src.backend.models.database import SessionLocal
 from src.backend.models.stock_universe import StockUniverse
 from src.preprocessing.historical_fundamentals import fundamental_snapshot
+from src.preprocessing.historical_prices import historical_prices
 
 logger = logging.getLogger(__name__)
 
@@ -577,9 +578,8 @@ def load_backtest_data(date_ref: date):
 
     # --- OHLCV historis (pengganti yf.download, window 120 hari) ---
     print("   [i] Backtest: memuat Master_OHLCV_15Tahun.parquet...")
-    df_ohlcv = pd.read_parquet('data/Master_OHLCV_15Tahun.parquet')
-    df_ohlcv['Date'] = pd.to_datetime(df_ohlcv['Date'])
-    df_ohlcv['Ticker'] = df_ohlcv['Ticker'].astype(str).str.replace('.JK', '', regex=False)
+    archive = historical_prices()
+    df_ohlcv = archive.bars(start=date_ref - timedelta(days=120), end=date_ref)
 
     ts_ref = pd.Timestamp(date_ref)
     traded_days = set(df_ohlcv.loc[
@@ -597,14 +597,16 @@ def load_backtest_data(date_ref: date):
 
     # Pivot ke struktur MultiIndex (Ticker, field) seperti yf.download(group_by='ticker')
     df_tech = (
-        window.pivot(index='Date', columns='Ticker', values=['Close', 'Volume'])
+        window.assign(Close=window['Analysis Close']).pivot(
+            index='Date', columns='Ticker', values=['Close', 'Volume', 'Turnover Proxy', 'Estimated Volume'])
         .swaplevel(axis=1)
         .sort_index(axis=1)
     )
 
     # --- df_summary (pengganti API summary): Close terakhir + ListedShares ---
-    window = window.sort_values(['Ticker', 'Date'])
-    last_close = window.groupby('Ticker')['Close'].last()
+    marks = archive.trade_marks(window["Ticker"].unique(), max(traded_days).date() if traded_days else date_ref)
+    last_close = pd.Series({code: price for code, (price, _) in marks.items()}, dtype=float, name="Close")
+    last_close.index.name = "Ticker"
 
     # --- Fundamental kuartalan (pengganti yfinance .info) ---
     print("   [i] Backtest: memuat fundamental_quarterly.parquet...")
@@ -614,7 +616,15 @@ def load_backtest_data(date_ref: date):
     period_str = f"Q{fq} {fy}"
     snapshot = fundamental_snapshot(df_fq, sorted(tickers_valid), fy, fq, as_of=date_ref)
     eps, roe, der = snapshot["EPS"], snapshot["ROE"], snapshot["DER"]
-    shares = snapshot["ListedShares"]
+    shares = pd.Series({
+        code: (row["ListedShares"] * float(archive.position_factor(
+            code, row["ListedSharesDate"].date(), date_ref, quote_units=True))
+            if pd.notna(row["ListedSharesDate"]) and
+            not archive.uncertain_between(code, row["ListedSharesDate"].date(), date_ref) and
+            not archive.rights_issues_between(code, row["ListedSharesDate"].date(), date_ref) else np.nan)
+        for code, row in snapshot.iterrows()
+    }, dtype=float)
+    shares.index.name = "Ticker"
 
     # --- Rakit df_summary & df_fund dengan index 'Kode' ---
     df_summary = pd.DataFrame({
@@ -1011,13 +1021,22 @@ def run_live_preprocessing(backtest: bool = False, date: date = None):
             
             # 1. Kalkulasi Estimasi Nilai Transaksi Harian (Estimated Trading Value)
             #    ETV = Close x Volume
-            estimated_trading_value = df_saham['Close'] * df_saham['Volume']
+            estimated_trading_value = (df_saham['Turnover Proxy'] if backtest
+                                       else df_saham['Close'] * df_saham['Volume'])
+            if backtest:
+                recent = estimated_trading_value.tail(60)
+                missing_turnover = recent.isna() & df_saham['Volume'].reindex(recent.index).gt(0)
+                if missing_turnover.any():
+                    logger.info("Backtest %s: basis harga atau volume %s belum pasti untuk ADTV.", date, ticker)
+                    continue
+                estimated_trading_value = estimated_trading_value.mask(df_saham['Volume'].eq(0), 0.)
+            activity_volume = df_saham['Estimated Volume'] if backtest else df_saham['Volume']
 
             # 2. ADTV_60 (Mean) dan MDTV_60 (Median) 60 Hari
             adtv_60 = float(estimated_trading_value.tail(60).mean())
             mdtv_60 = float(estimated_trading_value.tail(60).median())
-            vol_30d_median = float(df_saham['Volume'].tail(30).median())
-            vol_30d_mean = float(df_saham['Volume'].tail(30).mean())
+            vol_30d_median = float(activity_volume.tail(30).median())
+            vol_30d_mean = float(activity_volume.tail(30).mean())
 
             # Proteksi division by zero: median transaksi 0 -> saham mati total,
             # langsung ditandai abnormal (juga akan tereliminasi filter ADTV)
@@ -1034,12 +1053,12 @@ def run_live_preprocessing(backtest: bool = False, date: date = None):
 
                 # --- SIGNAL 2: Volume Spike ---
                 # Volume hari ini meledak (> 3x rata-rata volume 30 hari)
-                vol_today = float(df_saham['Volume'].iloc[-1])
+                vol_today = float(activity_volume.iloc[-1])
                 volume_spike = (vol_today > (vol_30d_mean * 3))
 
                 # --- SIGNAL 3: Deteksi Kenaikan Harga Kosong (Fake Markup) ---
                 harga_naik = df_saham['Close'].diff() > 0
-                volume_tipis = df_saham['Volume'] < (vol_30d_median * 0.5)
+                volume_tipis = activity_volume < (vol_30d_median * 0.5)
                 pola_markup = (harga_naik & volume_tipis).tail(3)
                 indikasi_markup = pola_markup.sum() >= 2
 

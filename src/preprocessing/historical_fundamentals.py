@@ -18,7 +18,7 @@ def fundamental_snapshot(frame, tickers, fiscal_year, fiscal_quarter, *, as_of=N
         published = pd.to_datetime(rows["Report_Date"], errors="coerce")
         rows = rows.loc[published.isna() | published.le(pd.Timestamp(as_of))].copy()
     rows["_key"] = rows["Fiscal_Period"].map(lambda value: (int(value.split()[1]), int(value.split()[0][1:])))
-    past = rows.loc[rows["_key"] <= target]
+    past = rows.loc[rows["_key"].map(lambda key: key <= target).astype(bool)]
     period = f"Q{fiscal_quarter} {fiscal_year}"
     current = past.loc[past["Fiscal_Period"].eq(period)]
     pivot = current.pivot_table(index="Ticker", columns="Metric", values="Value", aggfunc="last")
@@ -49,8 +49,12 @@ def fundamental_snapshot(frame, tickers, fiscal_year, fiscal_quarter, *, as_of=N
     equity = column("Total Equity (Quarter)").combine_first(column("Total Equity"))
     shares = column("Share Outstanding")
     earlier_shares = past.loc[past["Metric"].eq("Share Outstanding")]
-    latest_shares = earlier_shares.sort_values("_key").groupby("Ticker")["Value"].last()
-    shares = shares.fillna(pd.to_numeric(latest_shares, errors="coerce"))
+    latest_shares = (earlier_shares.dropna(subset=["Value"]).sort_values("_key")
+                     .drop_duplicates("Ticker", keep="last").set_index("Ticker"))
+    shares = shares.fillna(pd.to_numeric(latest_shares["Value"], errors="coerce"))
+    share_dates = latest_shares["_key"].map(
+        lambda key: pd.Period(year=key[0], quarter=key[1], freq="Q").end_time.normalize()
+    )
     return pd.DataFrame({
         "PER": column("PE Ratio (Quarter)"),
         "PBV": column("Price to Book Value (Quarter)"),
@@ -58,4 +62,5 @@ def fundamental_snapshot(frame, tickers, fiscal_year, fiscal_quarter, *, as_of=N
         "ROE": column("Return on Equity (Quarter)"),
         "DER": column("Total Debt (Quarter)") / equity,
         "ListedShares": shares,
+        "ListedSharesDate": share_dates,
     }, index=index).replace([np.inf, -np.inf], np.nan)
