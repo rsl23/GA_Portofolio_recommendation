@@ -30,20 +30,24 @@ from .ga_config import RiskProfile
 @dataclass(frozen=True)
 class Limits:
     min_vol_ratio: float
-    max_vol_ratio: float
+    max_vol_ratio: float | None
     min_core_weight: float
     max_stock_weight: float
     max_sector_weight: float
     upside_coefficient: float
 
+    @property
+    def volatility_ceiling(self) -> float:
+        return math.inf if self.max_vol_ratio is None else self.max_vol_ratio
 
-POLICY_VERSION = "composition-v2-risk-caps-v3"
+
+POLICY_VERSION = "composition-v2-risk-caps-v4"
 ADAPTIVE_POLICY_VERSION = "composition-v2-conservative-adaptive-v1"
 
 LIMITS = {
     "Conservative": Limits(0.0, 1.10, 0.60, 0.20, 0.35, 0.0),
     "Moderate": Limits(0.0, 1.25, 0.30, 0.25, 0.45, 0.10),
-    "Aggressive": Limits(0.0, 1.50, 0.00, 0.35, 0.60, 0.25),
+    "Aggressive": Limits(0.0, None, 0.00, 0.35, 0.60, 0.25),
 }
 ADAPTIVE_CONSERVATIVE_LIMITS = Limits(0.0, 1.15, 0.40, 0.22, 0.40, 0.10)
 ADAPTIVE_VOLATILITY_PENALTY = 0.30
@@ -115,7 +119,7 @@ def metrics(config, lots, *, prices_per_lot=None):
     sector = max(float(weights[group].sum()) for group in features.groups)
     distances = {
         "min_vol_ratio": max(0.0, limits.min_vol_ratio - ratio),
-        "max_vol_ratio": max(0.0, ratio - limits.max_vol_ratio),
+        "max_vol_ratio": max(0.0, ratio - limits.volatility_ceiling),
         "min_core_weight": max(0.0, limits.min_core_weight - core),
         "max_stock_weight": max(0.0, stock - limits.max_stock_weight),
         "max_sector_weight": max(0.0, sector - limits.max_sector_weight),
@@ -209,7 +213,7 @@ def trim_execution_lots(config, planned_lots, prices_per_lot, *, min_lots=None, 
 
     def risk_gap(measurement):
         ratio = measurement["volatility_ratio"]
-        return max(0., limits.min_vol_ratio-ratio, ratio-limits.max_vol_ratio)
+        return max(0., limits.min_vol_ratio-ratio, ratio-limits.volatility_ceiling)
 
     # The signal-day GA cannot know which next-session orders will fill. At
     # execution, only cancel/reduce planned orders; never select a new ticker.
@@ -298,7 +302,7 @@ def _reference_weights(config):
     groups = [np.flatnonzero(sectors == sector) for sector in sorted(set(sectors))]
     core = features.core_mask[available]
     policy = ProfilePolicy(limits.min_core_weight, limits.max_stock_weight,
-                           limits.max_sector_weight, limits.max_vol_ratio)
+                           limits.max_sector_weight, limits.volatility_ceiling)
     covariance = features.covariance[np.ix_(available, available)]
     weights = _project(np.ones(len(available)), core, groups, policy)
     step = .8 / max(float(np.linalg.norm(covariance, ord=np.inf)), 1e-9)
@@ -353,12 +357,12 @@ def _guided_genes(config, rng, reference=None):
     groups = [np.flatnonzero(sectors == sector) for sector in sorted(set(sectors))]
     core = features.core_mask[indices]
     policy = ProfilePolicy(limits.min_core_weight, limits.max_stock_weight,
-                           limits.max_sector_weight, limits.max_vol_ratio)
+                           limits.max_sector_weight, limits.volatility_ceiling)
     weights = _project(rng.uniform(.8, 1.2, count), core, groups, policy)
     covariance = features.covariance[np.ix_(indices, indices)]
     step = .5 / max(float(np.linalg.norm(covariance, ord=np.inf)), 1e-9)
     lower = (limits.min_vol_ratio + (.005 if limits.min_vol_ratio else 0)) * features.benchmark_vol
-    upper = (limits.max_vol_ratio - .005) * features.benchmark_vol
+    upper = (limits.volatility_ceiling - .005) * features.benchmark_vol
     for _ in range(32):
         variance = float(weights @ covariance @ weights)
         if lower ** 2 <= variance <= upper ** 2:
@@ -460,9 +464,10 @@ def _run(config):
                     break
         population = elites + children
     if best_feasible is None:
-        detail = (f" Profil {config.profile.value}: IHSG {features.benchmark_vol:.2%}, "
-                  f"batas volatilitas portofolio {limits.min_vol_ratio*features.benchmark_vol:.2%}"
-                  f"–{limits.max_vol_ratio*features.benchmark_vol:.2%}.")
+        detail = f" Profil {config.profile.value}: IHSG {features.benchmark_vol:.2%}."
+        if limits.max_vol_ratio is not None:
+            detail += (f" Batas volatilitas portofolio {limits.min_vol_ratio*features.benchmark_vol:.2%}"
+                       f"–{limits.max_vol_ratio*features.benchmark_vol:.2%}.")
         if closest is not None:
             near = closest[1]
             detail += (f" Kandidat terdekat yang dicoba {near['volatility']:.2%} "

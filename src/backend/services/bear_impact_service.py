@@ -1,6 +1,5 @@
 """Read-only adapter for a paired bear-allocation policy experiment."""
 from datetime import date
-from pathlib import Path
 import math
 
 import pandas as pd
@@ -8,9 +7,7 @@ import pandas as pd
 from src.backend.services.bear_allocation_replay import AllocationReplayUnavailable, run_allocation_comparison
 from src.backend.services.risk_evaluation import PROFILE_ALIASES
 from src.preprocessing.capital_allocation_policy import recommend_fraction
-
-DATA_DIR = Path(__file__).resolve().parents[3] / 'data'
-
+from src.preprocessing.historical_prices import HistoricalPriceError, adjust_positions, historical_prices
 
 def _value(value, label):
     try:
@@ -38,9 +35,8 @@ def historical_assessments(db, decision_dates):
     earliest = ihsg.loc[:str(min(decision_dates))].index[-CONFIG.slow_ma:]
     if len(earliest) < CONFIG.slow_ma:
         raise AllocationReplayUnavailable('Histori indikator bear belum cukup sebelum keputusan awal.')
-    bars = pd.read_parquet(DATA_DIR/'Master_OHLCV_15Tahun.parquet',
-        columns=['Date','Ticker','Close','Volume'],
-        filters=[('Date','>=',earliest[0]),('Date','<=',pd.Timestamp(last))])
+    bars = (historical_prices().bars(start=earliest[0], end=last)
+            .drop(columns="Close").rename(columns={"Analysis Close": "Close"}))
     bars['Date'] = pd.to_datetime(bars['Date'])
     bars = bars.set_index('Date',drop=False).sort_index()
     results = {}
@@ -64,6 +60,8 @@ def prepare_allocation_replay(db, portfolio, performance, start_date=None, end_d
     from src.preprocessing.bear_market_detection import _historical_context, _series, _clean
     if performance.get('price_accounting_status',performance.get('accounting_status')) != 'verified':
         raise AllocationReplayUnavailable('Arus dana dan NAV sumber belum cukup terverifikasi untuk replay alokasi.')
+    if (performance.get("dividend_data") or {}).get("status") in {"partial", "unavailable"}:
+        raise AllocationReplayUnavailable("Cakupan atau basis dividen sumber belum lengkap untuk replay alokasi.")
     rows = [r for r in performance['series'] if r.get('is_market_session') is not False
             and (not start_date or r['date'][:10]>=str(start_date))
             and (not end_date or r['date'][:10]<=str(end_date))]
@@ -90,27 +88,35 @@ def prepare_allocation_replay(db, portfolio, performance, start_date=None, end_d
     if set(schedule)-row_dates:
         raise AllocationReplayUnavailable('Ada tanggal rebalance tanpa valuasi sesi yang lengkap.')
     all_codes = sorted({c for s in snapshots for c in s['lots']})
-    bars = pd.read_parquet(DATA_DIR/'Master_OHLCV_15Tahun.parquet',
-        columns=['Date','Ticker','Close'],filters=[('Date','in',[pd.Timestamp(d) for d in schedule]),
-            ('Ticker','in',[c+'.JK' for c in all_codes])])
+    archive = historical_prices()
+    bars = archive.bars(tickers=all_codes, start=first, end=last)
+    bars = bars.loc[bars["Date"].isin(pd.to_datetime(list(schedule))), ["Date", "Ticker", "Execution Close"]]
     bars['Date'] = pd.to_datetime(bars['Date']).dt.strftime('%Y-%m-%d')
-    bars['Ticker'] = bars['Ticker'].str.removesuffix('.JK')
-    quotes = {(r.Date,r.Ticker):r.Close for r in bars.itertuples()}
+    quotes = {(day, code): close for day, code, close in bars.itertuples(index=False, name=None)}
     market = _clean(_series(_historical_context(),'^JKSE'),date.fromisoformat(last))
     decisions, previous_lots = [], {}
     for day,snapshot in sorted(schedule.items()):
         node = snapshot['node']; meta = node.rebalance_metadata or {}
-        old_lots = previous_lots
-        if day != first:
-            earlier = [s for s in snapshots if s['date']<day]
-            old_lots = earlier[-1]['lots'] if earlier else {}
+        earlier = [s for s in snapshots if s['date']<day] if day != first else []
+        effective = date.fromisoformat(day)
+        try:
+            new_lots, _ = adjust_positions(
+                archive, snapshot["lots"], {}, date.fromisoformat(snapshot["date"]), effective,
+            )
+            old_lots = previous_lots
+            if earlier:
+                old_lots, _ = adjust_positions(
+                    archive, earlier[-1]["lots"], {}, date.fromisoformat(earlier[-1]["date"]), effective,
+                )
+        except HistoricalPriceError as exc:
+            raise AllocationReplayUnavailable(str(exc)) from exc
         def weights(lots):
-            values = {c:q*100*_value(quotes.get((day,c)),f'Harga {c} pada {day}') for c,q in lots.items()}
+            values = {c:float(q)*100*_value(quotes.get((day,c)),f'Harga {c} pada {day}') for c,q in lots.items()}
             total = sum(values.values())
             if lots and total<=0:
                 raise AllocationReplayUnavailable('Nilai keranjang saham tidak positif.')
             return {c:v/total for c,v in values.items()}
-        old_weights,new_weights = weights(old_lots),weights(snapshot['lots'])
+        old_weights,new_weights = weights(old_lots),weights(new_lots)
         completed = market.loc[market.index<pd.Timestamp(day)]
         if completed.empty:
             raise AllocationReplayUnavailable('Sesi sinyal sebelum eksekusi tidak tersedia.')

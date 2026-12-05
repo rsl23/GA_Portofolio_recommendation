@@ -122,8 +122,8 @@ def _fetch_close_from_yfinance(codes: list, chunk_size: int = 200) -> dict:
     Ambil harga close terakhir tiap kode saham (.JK) dari yfinance, diunduh
     per batch (chunk_size ticker/request) agar hemat panggilan.
 
-    auto_adjust=False sengaja dipakai agar 'Close' = harga penutupan asli
-    (bukan adjusted close), sehingga Market_Cap = ListedShares x Close akurat.
+    auto_adjust=False meminta kolom Close dari Yahoo. Close historis masih
+    dapat disesuaikan oleh penyedia. Jalur ini mengambil kuotasi live terakhir.
 
     Returns: {kode: close}; ticker yang gagal diambil di-skip.
     """

@@ -92,6 +92,7 @@ class UpdateHargaBeliRequest(BaseModel):
 class UpdateHoldingRequest(UpdateHargaBeliRequest):
     jumlah_lot: int = Field(..., ge=0, le=2147483647, strict=True)
     expected_lots: int = Field(..., ge=0, le=2147483647, strict=True)
+    correct_initial_trade: bool = False
 
 
 # Baris riwayat portofolio (ringkasan, tanpa alokasi detail)

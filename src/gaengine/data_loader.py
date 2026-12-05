@@ -50,6 +50,7 @@ from src.gaengine.progress import report_progress
 from src.gaengine.market_stress import load_market_stress
 from src.preprocessing.stock_filtering import get_fiscal_period, run_live_preprocessing
 from src.preprocessing.historical_fundamentals import fundamental_snapshot
+from src.preprocessing.historical_prices import PRICE_FILE, historical_prices
 
 env_path = Path('.') / '.env'
 load_dotenv(dotenv_path=env_path)
@@ -62,7 +63,6 @@ BASE_URL = os.getenv("BASE_URL")
 ROOT     = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = ROOT / "data"
 
-PRICE_FILE       = DATA_DIR / "Master_OHLCV_15Tahun.parquet"
 FUND_FILE        = DATA_DIR / "fundamental_quarterly.parquet"
 DIVIDEND_FILE    = DATA_DIR / "dividend_events_20_tahun.xlsx"
 RISKFREE_FILE    = DATA_DIR / "BI-7Day-RR.xlsx"
@@ -449,7 +449,7 @@ def _load_dividend_yields(
     codes: List[str],
     date_ref: date,
     prices: pd.Series,
-    *, dividend_file=None,
+    *, dividend_file=None, archive=None,
 ) -> Dict[str, float]:
 
     logger.info("_load_dividend_yields: n_codes=%d, window 1 tahun (%s .. %s), "
@@ -471,11 +471,19 @@ def _load_dividend_yields(
         & (df["Ex_Dividend_Date"] > start_date)
         & (df["Ex_Dividend_Date"] <= end_date)
     ]
+    if archive is not None:
+        df = df.copy()
+        amounts = df.reindex(columns=["Ticker", "Ex_Dividend_Date", "Dividend_Per_Saham",
+                                     "Close", "Close_Sebelum_ExDate"])
+        df["Dividend_Per_Saham"] = [
+            float(nominal) / float(archive.position_factor(code, day.date(), date_ref, quote_units=True))
+            if nominal is not None and not archive.uncertain_between(code, day.date(), date_ref) else np.nan
+            for code, day, amount, close, prior in amounts.itertuples(index=False, name=None)
+            for nominal in [archive.nominal_dividend_amount(code, day.date(), amount, close, prior)]
+        ]
 
-    dividend_ttm = (
-        df.groupby("Ticker")["Dividend_Per_Saham"]
-        .sum()
-    )
+    dividends = df.groupby("Ticker")["Dividend_Per_Saham"]
+    dividend_ttm = dividends.sum().where(dividends.count() == dividends.size())
 
     n_nonzero = int((dividend_ttm > 0).sum())
     logger.info("_load_dividend_yields: %d emiten punya dividen > 0 dalam window | contoh TTM: %s",
@@ -566,11 +574,9 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
     # 2. OHLCV historis (window `lookback_days` hari ke belakang dari date_ref)
     report_progress("market", "Membaca riwayat harga saham",
                     "Mengumpulkan pergerakan harga dan aktivitas perdagangan pada periode simulasi.")
-    df_price = pd.read_parquet(PRICE_FILE)
-    df_price["Date"] = pd.to_datetime(df_price["Date"])
-    df_price["Ticker"] = df_price["Ticker"].astype(str).str.replace(".JK", "", regex=False)
-
+    archive = historical_prices(PRICE_FILE)
     ts_ref = pd.Timestamp(date_ref)
+    df_price = archive.bars(start=date_ref - timedelta(days=lookback_days), end=date_ref)
     # Some source files include carried-forward OHLCV bars on exchange holidays.
     # A session exists only if at least one stock actually traded that day.
     volume = pd.to_numeric(df_price["Volume"], errors="coerce")
@@ -583,6 +589,15 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
     if not traded_days:
         raise ValueError(f"Tidak ada hari dengan volume perdagangan hingga {date_ref}.")
     last_session = max(traded_days)
+    marks = archive.trade_marks(codes, last_session.date())
+    rejected = {
+        code for code in codes if code not in marks or
+        archive.uncertain_between(code, date_ref - timedelta(days=lookback_days), date_ref)
+    }
+    if rejected:
+        logger.warning("Backtest %s: harga nominal atau riwayat aksi belum pasti untuk %s.",
+                       date_ref, ", ".join(sorted(rejected)))
+        codes = [code for code in codes if code not in rejected]
     window = df_price[
         (df_price["Date"] <= ts_ref) &
         (df_price["Date"] > ts_ref - pd.Timedelta(days=lookback_days)) &
@@ -594,18 +609,19 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
 
     # Signal valuation uses only trades already observed by the cutoff. A
     # suspension carries the last trade as a mark, never as an executable price.
-    past_trades = df_price.loc[
-        (df_price["Date"] <= ts_ref) & df_price["Ticker"].isin(codes)
-        & (volume > 0) & pd.to_numeric(df_price["Close"], errors="coerce").gt(0)
-        & np.isfinite(pd.to_numeric(df_price["Close"], errors="coerce"))
+    past_trades = archive.bars(tickers=codes, end=date_ref)
+    past_trades = past_trades.loc[
+        past_trades["Volume"].gt(0) & past_trades["Analysis Close"].gt(0)
+        & np.isfinite(past_trades["Analysis Close"])
     ]
     df_close = past_trades.pivot_table(
-        index="Date", columns="Ticker", values="Close", aggfunc="last",
+        index="Date", columns="Ticker", values="Analysis Close", aggfunc="last",
     ).sort_index()
     sessions = pd.DatetimeIndex(sorted(traded_days))
     df_close = df_close.reindex(df_close.index.union(sessions)).ffill().reindex(sessions)
     traded_codes = set(past_trades.loc[past_trades.Date == last_session, "Ticker"])
     df_close.attrs['untraded_tickers'] = sorted(set(codes) - traded_codes)
+    df_close.attrs["execution_closes"] = {code: marks[code][0] for code in codes}
 
     # Likuiditas = ADTV 60 HARI BURSA TERAKHIR (ETV = Close x Volume), bukan
     # rata-rata seluruh window. Urutkan kronologis per ticker dulu agar
@@ -614,7 +630,7 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
         pd.DataFrame({
             "Ticker": window["Ticker"],
             "Date": window["Date"],
-            "ETV": window["Close"] * window["Volume"],
+            "ETV": window["Turnover Proxy"].mask(window["Volume"].eq(0), 0.),
         })
         .sort_values(["Ticker", "Date"])
     )
@@ -646,9 +662,9 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
     # 4. Dividend yield & risk-free yang bebas look-ahead
     #    `prices` = harga terakhir per ticker (<= date_ref) dipakai sebagai
     #    penyebut dividend yield TTM: yield = sigma(dividen 1 tahun) / harga.
-    last_prices = df_close.ffill().iloc[-1]
+    last_prices = pd.Series(df_close.attrs["execution_closes"], dtype=float)
     logger.info("[BACKTEST] last_prices (penyebut DivYld)=%s", _probe_series(last_prices))
-    div_map = _load_dividend_yields(codes, date_ref, last_prices)
+    div_map = _load_dividend_yields(codes, date_ref, last_prices, archive=archive)
     report_progress("market", "Membaca suku bunga Bank Indonesia",
                     "Menggunakan BI Rate historis sebagai acuan perbandingan dalam analisis.")
     risk_free = _load_bi_rate_history(date_ref)
@@ -912,6 +928,7 @@ def _assemble_market_data(
         print("Error: Data OHLCV / fundamental kosong. Perakitan dibatalkan.")
         return None
     df_close = df_close.sort_index()
+    decision_closes = df_close.attrs.get("execution_closes", df_close.iloc[-1])
 
     # Tradability belongs to execution, not candidate selection. Retain the
     # provider's untraded diagnostics for the order-filling stage.
@@ -919,7 +936,7 @@ def _assemble_market_data(
     candidates = [
         c for c in df_close.columns
         if c in metrics_map
-        and pd.notna(df_close[c].iloc[-1]) and df_close[c].iloc[-1] >= min_price
+        and pd.notna(df_close[c].iloc[-1]) and decision_closes.get(c, 0) >= min_price
     ]
     candidates = sorted(candidates)
 
@@ -934,7 +951,7 @@ def _assemble_market_data(
         candidates = sorted(candidates)
 
     # 3. Harga per lot (baris terakhir x 100 saham)
-    prices_per_lot = np.asarray([df_close[c].iloc[-1] * 100.0 for c in candidates], dtype=float)
+    prices_per_lot = np.asarray([decision_closes[c] * 100.0 for c in candidates], dtype=float)
 
     # 4. Returns matrix (N saham x T hari)
     df_close_ret = df_close[candidates].ffill()
@@ -1057,6 +1074,7 @@ def build_market_data(
                 div_yields = _load_dividend_yields(
                     market_data.stock_codes, dividend_date,
                     pd.Series(market_data.prices_per_lot / 100, index=market_data.stock_codes),
+                    archive=historical_prices(PRICE_FILE),
                 )
                 market_data.dividend_yields = np.array([div_yields.get(c, np.nan) for c in market_data.stock_codes])
             except (OSError, ValueError, ImportError, KeyError) as exc:

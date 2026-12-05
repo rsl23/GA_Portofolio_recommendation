@@ -702,10 +702,8 @@ def update_harga_beli_endpoint(
     current_user: dict = Depends(get_current_user),
 ):
     """
-    Ubah harga_beli (per lembar, IDR) milik user pada satu item portofolio ACTIVE.
-    Kepemilikan divalidasi dari JWT — user hanya bisa mengubah item di
-    portofolio aktif miliknya sendiri. total_investasi item ikut dihitung ulang:
-    jumlah_lot x 100 lembar x harga_beli.
+    Koreksi basis biaya per lembar untuk item portofolio aktif milik pengguna.
+    total_investasi mencatat basis biaya baru, yaitu jumlah_lot × 100 × harga_beli.
     """
     try:
         item = update_harga_beli(
@@ -735,9 +733,10 @@ def update_harga_beli_endpoint(
 @router.patch("/my-portfolio/{portfolio_id}/holdings/{ticker}", response_model=ApiResponse[PortfolioResponse])
 def update_holding_endpoint(portfolio_id: str, ticker: str, body: UpdateHoldingRequest,
                             db: Session = Depends(get_db), current_user: dict = Depends(get_current_user)):
-    from src.backend.services.portfolio_holdings import update_live_holding
+    from src.backend.services.portfolio_holdings import correct_initial_backtest_trade, update_live_holding
     try:
-        result = update_live_holding(db, current_user["sub"], portfolio_id, ticker, body)
+        update = correct_initial_backtest_trade if body.correct_initial_trade else update_live_holding
+        result = update(db, current_user["sub"], portfolio_id, ticker, body)
         return ApiResponse(message="Lot dan average beli berhasil diperbarui.", data=result)
     except ItemNotFoundError as exc:
         db.rollback()

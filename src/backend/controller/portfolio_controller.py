@@ -51,6 +51,10 @@ from src.gaengine.rebalancer import (
     compute_rebalance_deltas,
 )
 from src.preprocessing.bear_market_detection import assess_market
+from src.preprocessing.historical_prices import (
+    BACKTEST_PRICE_BASIS, BACKTEST_RIGHTS_POLICY, FIRST_100_SHARE_SESSION, HistoricalPriceError,
+    adjust_positions, credit_bonus_lots, historical_prices,
+)
 from src.preprocessing.capital_allocation_policy import (
     CONFIG as ALLOCATION_CONFIG,
     effective_fraction, recommend_fraction,
@@ -120,26 +124,12 @@ def _execution_close_prices(db: Session, tickers: set[str], requested: date, bac
     if not tickers:
         raise MarketDataUnavailableError("Tidak ada ticker untuk dieksekusi.")
     if backtest:
-        from pathlib import Path
-        root = Path(__file__).resolve().parent.parent.parent.parent
         try:
-            frame = pd.read_parquet(
-                root / "data" / "Master_OHLCV_15Tahun.parquet",
-                columns=["Date", "Ticker", "Close", "Volume"],
-                filters=[("Date", ">=", pd.Timestamp(requested - timedelta(days=14))),
-                         ("Date", "<=", pd.Timestamp(requested)),
-                         ("Ticker", "in", [f"{ticker}.JK" for ticker in tickers])],
-            )
-        except Exception as exc:
-            raise MarketDataUnavailableError(f"Harga Close backtest tidak dapat dibaca: {exc}") from exc
-        if frame.empty:
-            raise MarketDataUnavailableError(f"Tidak ada harga Close hingga {requested}.")
-        frame["Date"] = pd.to_datetime(frame["Date"]).dt.date
-        effective = _backtest_trading_day(requested)
-        day_rows = frame[frame["Date"] == effective]
-        prices = {str(row.Ticker).removesuffix(".JK"): float(row.Close)
-                  for row in day_rows.itertuples()
-                  if str(row.Ticker).removesuffix(".JK") in tickers and pd.notna(row.Close)}
+            effective = _backtest_trading_day(requested)
+            day_rows = _backtest_archive().bars(tickers=tickers, start=effective, end=effective)
+        except (OSError, ValueError) as exc:
+            raise MarketDataUnavailableError(f"Harga historis tidak dapat dibaca: {exc}") from exc
+        prices = day_rows.set_index("Ticker")["Execution Close"].dropna().to_dict()
         if require_volume:
             traded = {str(row.Ticker).removesuffix(".JK") for row in day_rows.itertuples()
                       if str(row.Ticker).removesuffix(".JK") in tickers
@@ -176,46 +166,69 @@ def _backtest_untraded_tickers(tickers: set[str], execution_day: date) -> set[st
     """Stocks with no actual trade on the execution session (Close is only a mark)."""
     if not tickers:
         return set()
-    import pandas as pd
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parent.parent.parent.parent
     try:
-        frame = pd.read_parquet(
-            root / "data" / "Master_OHLCV_15Tahun.parquet",
-            columns=["Date", "Ticker", "Volume", "Close"],
-            filters=[("Date", "=", pd.Timestamp(execution_day)),
-                     ("Ticker", "in", [f"{ticker}.JK" for ticker in tickers])],
-        )
-    except Exception as exc:
-        raise MarketDataUnavailableError(f"Volume eksekusi backtest tidak dapat dibaca: {exc}") from exc
-    traded = {
-        str(row.Ticker).removesuffix(".JK") for row in frame.itertuples()
-        if pd.notna(row.Volume) and row.Volume > 0
-        and pd.notna(row.Close) and math.isfinite(row.Close) and row.Close > 0
-    }
-    return tickers - traded
+        bars = _backtest_archive().bars(tickers=tickers, start=execution_day, end=execution_day)
+    except (OSError, ValueError) as exc:
+        raise MarketDataUnavailableError(f"Data eksekusi backtest tidak dapat dibaca: {exc}") from exc
+    valid = bars["Volume"].gt(0) & bars["Execution Close"].notna()
+    invalid = sorted(bars.loc[bars["Volume"].gt(0) & ~valid, "Ticker"])
+    if invalid:
+        logger.warning("Backtest %s: harga eksekusi historis belum pasti untuk %s.",
+                       execution_day, ", ".join(invalid))
+    return tickers - set(bars.loc[valid, "Ticker"])
+
+
+def _backtest_archive():
+    from src.gaengine.data_loader import PRICE_FILE
+
+    return historical_prices(PRICE_FILE)
+
+
+def _backtest_adjust_positions(positions, basis, after, through, bonuses=()):
+    if after == through or (not positions and not bonuses):
+        return dict(positions), dict(basis)
+    try:
+        return adjust_positions(_backtest_archive(), positions, basis, after, through,
+                                whole_lots=True, bonuses=bonuses)
+    except (OSError, HistoricalPriceError) as exc:
+        raise MarketDataUnavailableError(str(exc)) from exc
+
+
+def _backtest_bonus_entitlements(db, portfolio, through):
+    archive = _backtest_archive()
+    if not any(action.distribution_day and action.day <= through
+               for events in archive.actions.values() for action in events):
+        return []
+    lineage = _portfolio_lineage(db, portfolio, portfolio.user_id)
+    return archive.bonus_entitlements([
+        {"date": _as_date(node.execution_date), "positions": _snapshot_positions(db, node.id)}
+        for node in lineage
+    ], through)
+
+
+def _backtest_target_lots(targets, after, through):
+    if after == through or not targets:
+        return dict(targets)
+    archive = _backtest_archive()
+    adjusted = {}
+    for code, lots in targets.items():
+        if not archive.uncertain_between(code, after, through):
+            quantity = int(lots * archive.position_factor(code, after, through))
+            adjusted[code] = quantity
+        else:
+            logger.warning("Order %s dibatalkan: aksi korporasi antara %s dan %s belum pasti.",
+                           code, after, through)
+    return adjusted
 
 
 def _backtest_held_marks(tickers: set[str], as_of: date) -> dict[str, tuple[float, date]]:
     """Value a frozen holding at its last observed trade through this session."""
     if not tickers:
         return {}
-    import pandas as pd
-    from src.gaengine.data_loader import PRICE_FILE
-
     try:
-        rows = pd.read_parquet(
-            PRICE_FILE, columns=["Date", "Ticker", "Close"],
-            filters=[("Ticker", "in", [f"{code}.JK" for code in tickers]),
-                     ("Date", "<=", pd.Timestamp(as_of)), ("Volume", ">", 0),
-                     ("Close", ">", 0)],
-        )
-    except Exception as exc:
+        marks = _backtest_archive().trade_marks(tickers, as_of)
+    except (OSError, ValueError) as exc:
         raise MarketDataUnavailableError(f"Harga penilaian posisi beku tidak dapat dibaca: {exc}") from exc
-    latest = rows[np.isfinite(rows["Close"])].sort_values("Date").drop_duplicates("Ticker", keep="last")
-    marks = {row.Ticker.removesuffix(".JK"): (float(row.Close), row.Date.date())
-             for row in latest.itertuples()}
     if missing := tickers - marks.keys():
         raise MarketDataUnavailableError(
             f"Tidak ada harga transaksi historis hingga {as_of} untuk posisi beku: "
@@ -586,23 +599,14 @@ def _score_backtest_fills(config, signal, old_lots, cash, target, prices, profil
 
 
 def _pending_backtest_bars(tickers, after, until):
-    import pandas as pd
-    from src.gaengine.data_loader import PRICE_FILE
-
     try:
-        frame = pd.read_parquet(
-            PRICE_FILE, columns=["Date", "Ticker", "Close"],
-            filters=[("Ticker", "in", [f"{code}.JK" for code in tickers]),
-                     ("Date", ">", pd.Timestamp(after)), ("Date", "<", pd.Timestamp(until)),
-                     ("Volume", ">", 0), ("Close", ">", 0)],
-        )
-    except Exception as exc:
+        frame = _backtest_archive().bars(tickers=tickers, start=after + timedelta(days=1),
+                                         end=until - timedelta(days=1))
+    except (OSError, ValueError) as exc:
         raise MarketDataUnavailableError(f"Data untuk order tertunda tidak dapat dibaca: {exc}") from exc
-    frame = frame[np.isfinite(frame["Close"])].sort_values("Date").drop_duplicates(
-        ["Date", "Ticker"], keep="last")
+    frame = frame.loc[frame["Volume"].gt(0) & frame["Execution Close"].notna()]
     for day, bars in frame.groupby("Date", sort=True):
-        yield day.date(), {row.Ticker.removesuffix(".JK"): float(row.Close)
-                           for row in bars.itertuples()}
+        yield day.date(), bars.set_index("Ticker")["Execution Close"].to_dict()
 
 
 def _apply_pending_backtest_orders(db, portfolio, positions, basis, pending, until,
@@ -611,39 +615,60 @@ def _apply_pending_backtest_orders(db, portfolio, positions, basis, pending, unt
     """Apply each delayed fill on its actual session using the existing snapshot ledger."""
     from src.gaengine.guarded_rebalance import transaction_account
     targets = {entry["ticker"]: entry["target_lots"] for entry in pending}
+    original_target_day = portfolio.execution_date
     stock_codes = config.data.stock_codes
     universe = set(stock_codes)
     priorities = dict(zip(stock_codes, signal.genes))
     signal_prices = dict(zip(stock_codes, config.data.prices_per_lot / 100))
     maximum = config.max_stocks + len(signal_frozen)
     cash = portfolio.sisa_budget
+    db.flush()
+    bonuses = _backtest_bonus_entitlements(db, portfolio, until)
     ticker_ids = {s.ticker: s.id_stock for s in db.query(StockUniverse).filter(
-        StockUniverse.ticker.in_(set(positions) | targets.keys())).all()}
+        StockUniverse.ticker.in_(set(positions) | targets.keys() | {b.ticker for b in bonuses})).all()}
     items = initial_items
     for day, quotes in _pending_backtest_bars(set(targets), portfolio.execution_date, until):
         check_cancelled()
-        eligible = targets.keys() & quotes.keys()
+        effective_targets = _backtest_target_lots(targets, original_target_day, day)
+        eligible = effective_targets.keys() & quotes.keys()
         if not eligible:
             continue
-        marks = _backtest_held_marks(set(positions) - eligible, day)
+        try:
+            db.flush()
+            bonuses = _backtest_bonus_entitlements(db, portfolio, day)
+            current_positions, current_basis = _backtest_adjust_positions(
+                positions, basis, portfolio.execution_date, day, bonuses,
+            )
+            marks = _backtest_held_marks(set(current_positions) - eligible, day)
+        except MarketDataUnavailableError as exc:
+            logger.warning("Order tertunda pada %s tidak dapat dilaksanakan: %s", day, exc)
+            break
         prices = {**signal_prices, **{c: price for c, (price, _) in marks.items()}, **quotes}
-        desired = {**positions, **{code: targets[code] for code in eligible}}
+        desired = {**current_positions, **{code: effective_targets[code] for code in eligible}}
+        for code in eligible.copy():
+            if desired[code] == current_positions.get(code, 0):
+                del targets[code]
+                eligible.remove(code)
+        if not eligible:
+            if not targets:
+                break
+            continue
         try:
             fitted, _ = fit_buys_to_available_cash(
-                positions, desired, cash, prices, priorities, config.min_stocks,
+                current_positions, desired, cash, prices, priorities, config.min_stocks,
                 config.buy_fee_rate, config.sell_fee_rate,
             )
-            if not config.min_stocks <= len(fitted) <= maximum or fitted == positions:
+            if not config.min_stocks <= len(fitted) <= maximum or fitted == current_positions:
                 continue
             new_cash, fees = transaction_account(
-                positions, fitted, prices, cash, config.buy_fee_rate, config.sell_fee_rate)
+                current_positions, fitted, prices, cash, config.buy_fee_rate, config.sell_fee_rate)
             holdings = _marked_holdings_value(fitted, prices)
             if exposure_limit is not None and holdings > (
                 (holdings + _money(new_cash)) * _money(exposure_limit) + Decimal("0.01")
             ):
                 continue
             scored = _score_backtest_fills(
-                config, signal, {c: q for c, q in positions.items() if c not in signal_frozen},
+                config, signal, {c: q for c, q in current_positions.items() if c not in signal_frozen},
                 cash, fitted, prices, profile_v2,
             )
             if not scored.budget_ok:
@@ -655,19 +680,20 @@ def _apply_pending_backtest_orders(db, portfolio, positions, basis, pending, unt
             logger.info("Order tertunda pada %s belum dapat dilaksanakan: %s", day, exc)
             continue
 
-        deltas = {c: fitted.get(c, 0) - positions.get(c, 0) for c in eligible
-                  if fitted.get(c, 0) != positions.get(c, 0)}
+        deltas = {c: fitted.get(c, 0) - current_positions.get(c, 0) for c in eligible
+                  if fitted.get(c, 0) != current_positions.get(c, 0)}
         if missing := set(fitted) - ticker_ids.keys():
             raise StockNotFoundError(f"Ticker order tertunda tidak terdaftar: {', '.join(sorted(missing))}.")
         fill_prices = {c: prices[c] for c in deltas}
-        basis, _ = _apply_position_snapshot(positions, basis, fitted, fill_prices, 0.0)
+        basis, _ = _apply_position_snapshot(current_positions, current_basis, fitted, fill_prices, 0.0)
         if composition is not None and set(fitted) - universe:
             composition.update(compliant=None, reason="Posisi di luar kandidat tidak tercakup.")
         for code in deltas:
-            if fitted.get(code, 0) == targets[code]:
+            if fitted.get(code, 0) == effective_targets[code]:
                 del targets[code]
         metadata = {
             "deferred_fill": True,
+            "backtest_price_basis": BACKTEST_PRICE_BASIS,
             "execution_delta_lots": deltas,
             "execution_transaction_costs": fees,
             "buy_fee_rate": config.buy_fee_rate,
@@ -692,7 +718,7 @@ def _apply_pending_backtest_orders(db, portfolio, positions, basis, pending, unt
             status_portofolio=STATUS_ACTIVE_BACKTEST, is_rebalance=True, is_list_active=False,
             date_ref=portfolio.date_ref, execution_date=day, risk_profile=portfolio.risk_profile,
             name_portofolio=portfolio.name_portofolio, description=portfolio.description,
-            budget=float(_marked_holdings_value(positions, prices)) + cash,
+            budget=float(_marked_holdings_value(current_positions, prices)) + cash,
             total_terpakai=float(holdings), sisa_budget=new_cash, transaction_costs=fees,
             fitness_score=float(scored.fitness), sharpe_ratio=float(scored.sharpe_ratio),
             max_drawdown=float(scored.max_drawdown), avg_correlation=float(scored.avg_correlation),
@@ -812,6 +838,10 @@ def generate_new_portfolio(
         # Signals use the previous completed session. The scheduled session's
         # Close is an execution fill, never an input to the GA decision.
         execution_target = _backtest_execution_day(date_ref)
+        if execution_target < FIRST_100_SHARE_SESSION:
+            raise BacktestExecutionConstraintError(
+                "Backtest mendukung sesi sejak 6 Januari 2014, saat satu lot BEI menjadi 100 lembar."
+            )
         if pending_until is not None and execution_target >= pending_until:
             raise BacktestExecutionConstraintError(
                 f"Sesi eksekusi {execution_target} sudah mencapai jadwal rebalance berikutnya."
@@ -892,6 +922,11 @@ def generate_new_portfolio(
     old_weights_aligned = None
     old_signal_prices_per_lot: dict[str, float] = {}
     old_cost_basis: dict[str, float | None] = {}
+    snapshot_lots = {}
+    bonus_entitlements = []
+    snapshot_basis = {}
+    previous_execution_day = None
+    signal_holdings = {}
     eliminated_stocks = []
     execution_day = None
     all_close_prices: dict[str, float] = {}
@@ -952,47 +987,39 @@ def generate_new_portfolio(
                 old_portfolio_res.sisa_budget < -0.01):
                 raise ValueError("Kas portofolio lama tidak valid untuk rebalance.")
             leftover_cash = float(_money(old_portfolio_res.sisa_budget) + applied_contribution)
-            if backtest:
-                # Zero volume prevents a fill, not a GA decision. Keep all
-                # holdings in the signal NAV and evaluate them using past marks.
-                ga_old_lots = dict(old_lots)
-                tickers = set(old_lots) | set(market_data.stock_codes)
-                backtest_untraded = _backtest_untraded_tickers(tickers, execution_target)
-                execution_day = execution_target
-                traded = tickers - backtest_untraded
-                if traded:
-                    execution_day, all_close_prices = _execution_close_prices(
-                        db, traded, execution_target, True,
-                    )
-                held_marks = _backtest_held_marks(set(old_lots) & backtest_untraded, execution_target)
-                all_close_prices.update({code: mark[0] for code, mark in held_marks.items()})
-            else:
+            execution_day = execution_target if backtest else None
+            if not backtest:
                 execution_day, all_close_prices = _live_execution_prices(db, market_data, old_lots)
-            if backtest and execution_day != execution_target:
-                raise MarketDataUnavailableError("Hari harga eksekusi berbeda dari jadwal bursa efektif.")
-            if old_snapshot_row is not None:
-                old_cost_basis = _rebalance_cost_basis(
-                    db, old_snapshot_row, user_uuid, allow_legacy_reference=True,
-                )
-            previous_execution_day = (
-                old_snapshot_row.execution_date if old_snapshot_row is not None else None
-            ) or old_portfolio_res.date_ref or old_portfolio_res.created_at
-            previous_execution_day = _as_date(previous_execution_day)
+            previous_execution_day = _as_date(
+                old_snapshot_row.execution_date or old_portfolio_res.date_ref or old_portfolio_res.created_at
+            )
             effective_day = execution_day if backtest else live_formation_day
             if effective_day <= previous_execution_day:
                 raise MarketDataUnavailableError(
                     f"Hari pembentukan {effective_day} harus sesudah snapshot sebelumnya ({previous_execution_day})."
                 )
-            current_prices = {code: price * 100.0 for code, price in all_close_prices.items()}
-            
+            if backtest and not _uses_nominal_backtest_prices(old_snapshot_row):
+                raise BacktestExecutionConstraintError(
+                    "Snapshot backtest lama memakai basis harga berbeda; bentuk ulang portofolio awal sebelum rebalance."
+                )
+            old_cost_basis = _rebalance_cost_basis(
+                db, old_snapshot_row, user_uuid, allow_legacy_reference=True,
+            )
+            if backtest:
+                snapshot_lots, snapshot_basis = dict(old_lots), dict(old_cost_basis)
+                bonus_entitlements = _backtest_bonus_entitlements(
+                    db, old_snapshot_row, pending_until or series_end or execution_day,
+                )
+                ga_old_lots, old_cost_basis = _backtest_adjust_positions(
+                    snapshot_lots, snapshot_basis, previous_execution_day, decision_day, bonus_entitlements,
+                )
+                signal_holdings = dict(ga_old_lots)
+
             # Find eliminated stocks
             for code in old_lots:
                 if code not in market_data.stock_codes:
                     eliminated_stocks.append(code)
             
-            old_weights_aligned, new_nav = align_old_weights_to_market(
-                old_lots, current_prices, leftover_cash, market_data.stock_codes
-            )
             if backtest:
                 signal_marks = _backtest_held_marks(set(ga_old_lots), decision_day)
                 signal_closes = {code: mark[0] for code, mark in signal_marks.items()}
@@ -1010,14 +1037,13 @@ def generate_new_portfolio(
                         "Posisi beku menyisakan modal atau slot saham yang tidak cukup untuk GA."
                     )
             else:
-                old_signal_prices_per_lot = {
-                    code: price * 100.0 for code, price in all_close_prices.items()
-                }
-                ga_budget = new_nav
-            
-            # Override budget with NAV
-            request.budget = new_nav
-            logger.info("Rebalancing mode. NAV computed as Rp%.2f", new_nav)
+                old_signal_prices_per_lot = {code: price * 100.0 for code, price in all_close_prices.items()}
+                old_weights_aligned, ga_budget = align_old_weights_to_market(
+                    old_lots, old_signal_prices_per_lot, leftover_cash, market_data.stock_codes,
+                )
+                new_nav = ga_budget
+                request.budget = new_nav
+                logger.info("Rebalancing mode. NAV computed as Rp%.2f", new_nav)
             
         except PortfolioNotFoundError:
             # Pesan disesuaikan mode agar user tahu portofolio MODE MANA yang
@@ -1031,16 +1057,8 @@ def generate_new_portfolio(
     if execution_day is None:
         if backtest:
             execution_day = execution_target
-            backtest_untraded = _backtest_untraded_tickers(set(market_data.stock_codes), execution_target)
-            traded = set(market_data.stock_codes) - backtest_untraded
-            if traded:
-                execution_day, all_close_prices = _execution_close_prices(
-                    db, traded, execution_target, True, require_volume=True,
-                )
         else:
             execution_day, all_close_prices = _live_execution_prices(db, market_data, {})
-        if backtest and execution_day != execution_target:
-            raise MarketDataUnavailableError("Hari harga eksekusi berbeda dari jadwal bursa efektif.")
     if not name_portofolio:
         name_portofolio = f"Portofolio {request.risk_profile} {(execution_day if backtest else live_formation_day).isoformat()}"
     live_untraded = (_live_untraded_tickers(db, market_data, old_lots, execution_day)
@@ -1110,14 +1128,8 @@ def generate_new_portfolio(
                 f"({history.shape[1]} tersedia). Gunakan fitness legacy pada kedua mode "
                 "atau lengkapi histori; CVaR tidak diganti dengan angka nol."
             )
-    # The GA uses decision prices from MarketData. This price vector is for
-    # execution: an unfilled new candidate can use its signal price only as
-    # a placeholder for its zero executed lots.
-    ga_prices = ({code: _money(all_close_prices.get(code, price / 100))
-                  for code, price in zip(market_data.stock_codes, market_data.prices_per_lot)}
-                 if backtest else
-                 {code: _money(price) / 100 for code, price in
-                  zip(market_data.stock_codes, market_data.prices_per_lot)})
+    ga_prices = {code: _money(price) / 100 for code, price in
+                 zip(market_data.stock_codes, market_data.prices_per_lot)}
     if any(not price.is_finite() or price <= 0 for price in ga_prices.values()):
         raise MarketDataUnavailableError("Harga kandidat GA tidak valid untuk eksekusi.")
 
@@ -1226,15 +1238,37 @@ def generate_new_portfolio(
     # and trim lowest-priority BUY lots before the snapshot is persisted.
     desired_lots = {code: int(qty) for code, qty in
                     zip(market_data.stock_codes, solution.lots) if qty > 0}
-    ga_signal_lots = dict(desired_lots)
-    if backtest and old_portfolio_id is None:
-        backtest_untraded = _backtest_untraded_tickers(set(market_data.stock_codes), execution_day)
+    signal_lots = dict(desired_lots)
+    ga_signal_lots = signal_lots
     from src.gaengine.profile_policy import ProfileConstraintError
 
     signal_solution = solution
     retry_sessions = None
     while True:
         solution = signal_solution
+        if backtest:
+            old_lots, old_cost_basis = _backtest_adjust_positions(
+                snapshot_lots, snapshot_basis, previous_execution_day, execution_day, bonus_entitlements,
+            )
+            ga_signal_lots = _backtest_target_lots(signal_lots, decision_day, execution_day)
+            tickers = set(old_lots) | set(market_data.stock_codes)
+            backtest_untraded = _backtest_untraded_tickers(tickers, execution_day)
+            traded = tickers - backtest_untraded
+            all_close_prices = {}
+            if traded:
+                effective, all_close_prices = _execution_close_prices(
+                    db, traded, execution_day, True, require_volume=True,
+                )
+                if effective != execution_day:
+                    raise MarketDataUnavailableError("Hari harga eksekusi berbeda dari jadwal bursa efektif.")
+            held_marks = _backtest_held_marks(set(old_lots) & backtest_untraded, execution_day)
+            all_close_prices.update({code: mark[0] for code, mark in held_marks.items()})
+            ga_prices = {
+                code: _money(all_close_prices.get(code, price / 100))
+                for code, price in zip(market_data.stock_codes, market_data.prices_per_lot)
+            }
+            if old_portfolio_id:
+                request.budget = float(_marked_holdings_value(old_lots, all_close_prices)) + leftover_cash
         desired_lots = dict(ga_signal_lots)
         try:
             untraded = (backtest_untraded | signal_frozen) if backtest else live_untraded
@@ -1325,7 +1359,7 @@ def generate_new_portfolio(
             from src.backend.services.portfolio_signal_snapshot import score_execution_lots
             if backtest:
                 solution = _score_backtest_fills(
-                    config, signal_solution, ga_old_lots,
+                    config, signal_solution, {c: q for c, q in old_lots.items() if c not in signal_frozen},
                     leftover_cash if old_portfolio_id else float(request.budget),
                     affordable_lots, execution_price_map, composition_v2,
                 )
@@ -1371,17 +1405,6 @@ def generate_new_portfolio(
             if next_session is None:
                 raise
             execution_day, _ = next_session
-            tickers = set(old_lots) | set(market_data.stock_codes)
-            backtest_untraded = _backtest_untraded_tickers(tickers, execution_day)
-            traded = tickers - backtest_untraded
-            _, all_close_prices = _execution_close_prices(db, traded, execution_day, True)
-            held_marks = _backtest_held_marks(set(old_lots) & backtest_untraded, execution_day)
-            all_close_prices.update({code: mark[0] for code, mark in held_marks.items()})
-            ga_prices = {
-                code: _money(all_close_prices.get(code, price / 100))
-                for code, price in zip(market_data.stock_codes, market_data.prices_per_lot)
-            }
-            request.budget = float(_marked_holdings_value(old_lots, all_close_prices)) + leftover_cash
             logger.info("Memeriksa kembali kelayakan order rebalance pada sesi %s.", execution_day)
     deferred_signals = _deferred_untraded_signals(old_lots, ga_signal_lots, untraded - signal_frozen)
     if backtest and pending_until is not None and deferred_signals:
@@ -1487,14 +1510,14 @@ def generate_new_portfolio(
                 for code, qty in old_lots.items()
             }
         if signal_frozen:
-            signal_nav = ga_budget + sum(old_lots[c] * mark[0] * 100
+            signal_nav = ga_budget + sum(signal_holdings[c] * mark[0] * 100
                                          for c, mark in frozen_signal_marks.items())
             old_weights_dict = {
-                code: old_lots[code] * (
+                code: signal_holdings[code] * (
                     frozen_signal_marks[code][0] * 100 if code in signal_frozen
                     else old_signal_prices_per_lot[code]
                 ) / signal_nav
-                for code in old_lots
+                for code in signal_holdings
             }
         
         rebalance_deltas = compute_rebalance_deltas(
@@ -1575,6 +1598,8 @@ def generate_new_portfolio(
         rebalance_diagnostics.update(execution_price_sources=fallback_sources,
                                      fallback_price_date=market_data.price_date.isoformat())
     rebalance_diagnostics = rebalance_diagnostics or {}
+    if backtest:
+        rebalance_diagnostics["backtest_price_basis"] = BACKTEST_PRICE_BASIS
     if preview is not None:
         rebalance_diagnostics.update(
             bear_choice=resolved_bear_choice,
@@ -2605,7 +2630,7 @@ def update_harga_beli(db: Session, user_id: str, item_id: str, harga_beli: float
     """
     Ubah harga_beli (per lembar) pada satu item portofolio milik user.
     Validasi kepemilikan: item harus berada di portofolio milik user (dari JWT)
-    dan berstatus active - portofolio lama (replaced) tidak boleh diedit.
+    dan berstatus aktif. Koreksi mengubah basis biaya sisa posisi.
     total_investasi ikut dihitung ulang: jumlah_lot * 100 * harga_beli.
     Raises: ItemNotFoundError.
     """
@@ -2620,21 +2645,36 @@ def update_harga_beli(db: Session, user_id: str, item_id: str, harga_beli: float
     except (ValueError, TypeError, AttributeError) as e:
         raise ItemNotFoundError(f"ID tidak valid: {item_id}") from e
 
-    # Cek kepemilikan: item -> portofolio -> user (active saja)
+    # Lock the portfolio so the correction cannot race with its replacement.
     item = (
         db.query(PortofolioItem)
         .join(Portofolio, PortofolioItem.portofolio_id == Portofolio.id)
         .filter(
             PortofolioItem.id == item_uuid,
             Portofolio.user_id == user_uuid,
-            Portofolio.status_portofolio == "active",
+            Portofolio.status_portofolio.in_((STATUS_ACTIVE, STATUS_ACTIVE_BACKTEST)),
         )
+        .with_for_update(of=Portofolio)
         .first()
     )
     if item is None:
         raise ItemNotFoundError(
             "Item portofolio tidak ditemukan, bukan milik Anda, atau portofolionya sudah tidak aktif."
         )
+    portfolio = item.portofolio
+    if portfolio.status_portofolio == STATUS_ACTIVE_BACKTEST:
+        if not _uses_nominal_backtest_prices(portfolio):
+            raise ValueError("Koreksi harga beli memerlukan snapshot simulasi berbasis harga nominal.")
+        item.harga_beli = harga_beli
+        item.total_investasi = item.jumlah_lot * 100 * harga_beli
+        metadata = portfolio.rebalance_metadata or {}
+        portfolio.rebalance_metadata = {
+            **metadata,
+            "manual_cost_basis": {**(metadata.get("manual_cost_basis") or {}), item.stock.ticker: harga_beli},
+        }
+        db.commit()
+        db.refresh(item)
+        return item
 
     # Keep the old price-only API compatible with the inline position editor,
     # including explicit basis overrides equal to the snapshot reference price.
@@ -3266,6 +3306,10 @@ def _apply_position_snapshot(
     return next_basis, realized_pnl
 
 
+def _uses_nominal_backtest_prices(portfolio):
+    return (getattr(portfolio, "rebalance_metadata", None) or {}).get("backtest_price_basis") == BACKTEST_PRICE_BASIS
+
+
 def _rebalance_cost_basis(
     db: Session, portfolio: Portofolio, user_uuid: UUID,
     replay_cache: dict | None = None,
@@ -3284,6 +3328,8 @@ def _rebalance_cost_basis(
     is_backtest = portfolio.status_portofolio in (
         STATUS_ACTIVE_BACKTEST, STATUS_REPLACED_BACKTEST
     )
+    if is_backtest and _uses_nominal_backtest_prices(portfolio):
+        return {code: item["purchase_price"] for code, item in _snapshot_positions(db, portfolio.id).items()}
     positions: dict[str, int] = {}
     basis: dict[str, float | None] = {}
     for node in _portfolio_lineage(db, portfolio, user_uuid, known_portfolios):
@@ -3428,9 +3474,14 @@ def get_portfolio_performance(
         stock_ids = [item.stock_id for item, _ in zero_items]
         stock_id_to_ticker = {str(item.stock_id): code for item, code in zero_items}
 
-    # Load only the stored universe required by the complete rebalance chain.
+    # Read legacy snapshot prices on the ledger's original basis. New chains
+    # use nominal prices and replay corporate actions before same-day fills.
+    nominal_backtest = is_backtest and all(_uses_nominal_backtest_prices(node) for node in lineage)
+    archive = None
     sync_stats = None
     splits_by_date = {}
+    invalid_prices = None
+    estimated_prices = None
     if not is_backtest:
         price_rows = _query_price_rows(db, stock_ids, price_query_start, valuation_end)
         available_ids = {str(row.stock_id) for row in price_rows
@@ -3474,22 +3525,34 @@ def get_portfolio_performance(
         if valuation_end is not None:
             filters.append(("Date", "<=", pd.Timestamp(valuation_end)))
         try:
-            window = pd.read_parquet(price_file, filters=filters)
-        except Exception as exc:
+            if nominal_backtest:
+                archive = _backtest_archive()
+                window = archive.bars(tickers=tickers, start=price_query_start, end=valuation_end)
+            else:
+                window = pd.read_parquet(price_file, filters=filters)
+        except (OSError, ValueError, ImportError) as exc:
             raise PortfolioNotFoundError(f"Gagal membaca data Parquet: {exc}") from exc
         if window.empty:
             raise PortfolioNotFoundError("Belum ada data harga pada rentang simulasi ini.")
         window["Date"] = pd.to_datetime(window["Date"])
-        window["Ticker"] = window["Ticker"].astype(str).str.replace(".JK", "", regex=False)
-        if "Stock Splits" in window:
+        window["Ticker"] = window["Ticker"].astype(str).str.removesuffix(".JK")
+        if not nominal_backtest and "Stock Splits" in window:
             split_values = pd.to_numeric(window["Stock Splits"], errors="coerce")
             split_rows = window.loc[split_values.notna() & ~split_values.isin([0, 1])]
             splits_by_date = {day: set(group["Ticker"]) for day, group in split_rows.groupby("Date")}
-        close = pd.to_numeric(window["Close"], errors="coerce")
+        close = pd.to_numeric(window["Valuation Close" if nominal_backtest else "Close"], errors="coerce")
         traded = pd.to_numeric(window["Volume"], errors="coerce").gt(0) if "Volume" in window else True
         window["price"] = close.where(np.isfinite(close) & close.gt(0) & traded)
-        df_price = window.pivot_table(index="Date", columns="Ticker", values="price", aggfunc="last").sort_index()
-        df_price = df_price.reindex(pd.DatetimeIndex(window["Date"].unique()).sort_values())
+        days = pd.DatetimeIndex(window["Date"].unique()).sort_values()
+        df_price = window.pivot_table(index="Date", columns="Ticker", values="price", aggfunc="last").reindex(days)
+        if nominal_backtest:
+            df_price = df_price.reindex(columns=tickers)
+            window["invalid_mark"] = traded & window["price"].isna()
+            invalid_prices = window.pivot(index="Date", columns="Ticker", values="invalid_mark")
+            invalid_prices = invalid_prices.reindex(index=days, columns=tickers).eq(True)
+            window["estimated_mark"] = window["price"].notna() & window["Execution Close"].isna()
+            estimated_prices = window.pivot(index="Date", columns="Ticker", values="estimated_mark")
+            estimated_prices = estimated_prices.reindex(index=days, columns=tickers).eq(True)
 
     df_price.index = pd.to_datetime(df_price.index)
     if valuation_end is not None:
@@ -3529,7 +3592,8 @@ def get_portfolio_performance(
     actual_prices = df_price.copy()
     # A backtest position with no fresh trade retains its last valuation mark.
     # The valuation loop exposes every carried mark as stale.
-    df_price = actual_prices.ffill()
+    df_price = (archive.valuation_marks(actual_prices, invalid_prices.reindex(actual_prices.index))
+                if nominal_backtest else actual_prices.ffill())
     if not is_backtest:
         for ticker in df_price.columns:
             last_seen = pd.Series(actual_prices.index, index=actual_prices.index).where(
@@ -3539,7 +3603,8 @@ def get_portfolio_performance(
             df_price[ticker] = df_price[ticker].where(age <= pd.Timedelta(days=7))
     for mark_day, marks in formation_marks.items():
         df_price.loc[pd.Timestamp(mark_day), list(marks)] = list(marks.values())
-    df_price = df_price.dropna(how="all")
+    if not nominal_backtest:
+        df_price = df_price.dropna(how="all")
     if df_price.empty:
         raise PortfolioNotFoundError("Data harga belum cukup untuk menghitung performa.")
     # Legacy snapshots have no verified execution day. Keep their scheduled
@@ -3570,14 +3635,47 @@ def get_portfolio_performance(
     rows: list[dict] = []
     events: list[dict] = []
     reasons: list[str] = []
+    price_reasons: list[str] = []
+    reported_valuation_gaps: set[str] = set()
     accounting_status = "verified"
     price_accounting_status = "verified"
     dividend_events: list[dict] = []
     dividend_data = {"source": "data/dividend_events_20_tahun.xlsx", "status": "available",
                      "coverage": "recorded_events_only", "reasons": []}
+    bonuses = archive.bonus_entitlements(snapshots, df_price.index.max().date()) if nominal_backtest else []
+
+    def dividend_bonus_lots(ticker, after, ex_date):
+        return sum((archive.delivered_bonus_lots(bonus, ex_date - timedelta(days=1))
+                    for bonus in bonuses if bonus.ticker == ticker
+                    and after < bonus.distribution_day < ex_date), Decimal(0))
+
+    def dividend_share_factor(ticker, after, through):
+        try:
+            return archive.dividend_position_factor(ticker, after, through)
+        except HistoricalPriceError as exc:
+            dividend_data["status"] = "partial"
+            dividend_data["reasons"].append(str(exc))
+            return None
+
+    def dividend_amount(event):
+        amount = archive.nominal_dividend_amount(
+            event.ticker, event.ex_date, event.per_share, event.close, event.prior_close,
+        )
+        if amount is None:
+            dividend_data["status"] = "partial"
+            dividend_data["reasons"].append(
+                f"Basis dividen per lembar {event.ticker} pada {event.ex_date} belum dapat ditentukan."
+            )
+        return amount
+
     try:
         dividend_history = load_dividend_history()
-        dividend_schedule = dividend_entitlements(dividend_history, snapshots, df_price.index.max().date())
+        dividend_schedule = dividend_entitlements(
+            dividend_history, snapshots, df_price.index.max().date(),
+            share_factor=dividend_share_factor if nominal_backtest else None,
+            nominal_amount=dividend_amount if nominal_backtest else None,
+            bonus_lots=dividend_bonus_lots if bonuses else None,
+        )
         dividend_income: Decimal | None = Decimal("0")
         dividend_data.update({
             "first_event_date": str(dividend_history.first_event_date),
@@ -3605,6 +3703,8 @@ def get_portfolio_performance(
         nonlocal accounting_status, price_accounting_status
         if message not in reasons:
             reasons.append(message)
+        if price_ledger and message not in price_reasons:
+            price_reasons.append(message)
         if accounting_status != "invalid":
             accounting_status = "legacy_unverified" if legacy else "invalid"
         if price_ledger and price_accounting_status != "invalid":
@@ -3618,13 +3718,62 @@ def get_portfolio_performance(
             legacy=True,
         )
 
+    if is_backtest and not nominal_backtest:
+        mark_problem("Snapshot backtest lama perlu dibentuk ulang dengan basis harga dan aksi korporasi terbaru.",
+                     legacy=True)
     split_affected = set()
+    rights_issue_events = []
+    last_valuation_day = df_price.index.max().date()
+    previous_day = actual_start
     for timestamp in df_price.index:
         day = timestamp.date()
-        # Current ledger does not reconcile split lot quantities. Keep the
-        # existing NAV API, but do not certify its subsequent risk metrics.
-        split_affected.update(ticker for ticker in splits_by_date.get(timestamp, set())
-                              if positions.get(ticker, 0) > 0)
+        if nominal_backtest:
+            for ticker, lots in positions.items():
+                if ticker in split_affected:
+                    continue
+                try:
+                    factor = archive.position_factor(ticker, previous_day, day)
+                    for action in archive.rights_issues_between(ticker, previous_day, day):
+                        prior_factor = archive.position_factor(ticker, previous_day, action.day - timedelta(days=1))
+                        shares = Decimal(lots) * 100 * prior_factor.numerator / prior_factor.denominator
+                        ratio = action.rights_ratio
+                        deadline = action.last_exercise_day
+                        rights_issue_events.append({
+                            "ticker": ticker, "ex_date": action.day.isoformat(),
+                            "eligible_shares": float(shares),
+                            "rights_entitled": int(shares * ratio.numerator / ratio.denominator) if ratio else None,
+                            "last_exercise_date": deadline.isoformat() if deadline else None,
+                            "expired_by_end": last_valuation_day >= deadline if deadline else None,
+                            "policy": BACKTEST_RIGHTS_POLICY,
+                        })
+                except HistoricalPriceError as exc:
+                    split_affected.add(ticker)
+                    mark_problem(str(exc))
+                    continue
+                if factor != 1:
+                    positions[ticker] = Decimal(lots) * factor.numerator / factor.denominator
+                    if cost_basis.get(ticker) is not None:
+                        cost_basis[ticker] = cost_basis[ticker] * factor.denominator / factor.numerator
+                    shares = positions[ticker] * 100
+                    if shares != shares.to_integral_value():
+                        mark_problem(f"Split {ticker} menyisakan pecahan lembar pada {day}; nilai posisi bersifat teoretis.",
+                                     legacy=True)
+        else:
+            split_affected.update(ticker for ticker in splits_by_date.get(timestamp, set())
+                                  if positions.get(ticker, 0) > 0)
+        pending_bonus = {}
+        for bonus in bonuses:
+            if previous_day < bonus.distribution_day <= day:
+                credit_bonus_lots(positions, cost_basis, bonus.ticker,
+                                  archive.delivered_bonus_lots(bonus, day))
+            elif bonus.ex_date <= day < bonus.distribution_day:
+                pending_bonus[bonus.ticker] = pending_bonus.get(bonus.ticker, 0) + bonus.lots
+        bonus_price_gaps = {ticker for ticker in pending_bonus
+                            if ticker not in valid_tickers or pd.isna(df_price.at[timestamp, ticker])}
+        bonus_value = (None if bonus_price_gaps else
+                       sum((lots * 100 * _money(df_price.at[timestamp, ticker])
+                            for ticker, lots in pending_bonus.items()), Decimal(0)))
+        previous_day = day
         day_contributions = Decimal("0")
         day_dividends = Decimal("0") if dividend_income is not None else None
         while dividend_index < len(dividend_schedule) and dividend_schedule[dividend_index]["ex_date"] <= day:
@@ -3690,6 +3839,9 @@ def get_portfolio_performance(
             delta = {ticker: next_positions.get(ticker, 0) - positions.get(ticker, 0)
                      for ticker in set(positions) | set(next_positions)
                      if next_positions.get(ticker, 0) != positions.get(ticker, 0)}
+            if nominal_backtest and split_affected:
+                cash_balance = None
+                realized_pnl = None
             cash_before = cash_balance
             before_holdings = Decimal("0")
             before_known = True
@@ -3699,8 +3851,9 @@ def get_portfolio_performance(
                     missing_price_tickers.append(ticker)
                 else:
                     before_holdings += lots * 100 * _money(df_price.at[timestamp, ticker])
-            nav_before = (cash_before + before_holdings + dividend_income
-                          if cash_before is not None and before_known and dividend_income is not None else None)
+            nav_before = (cash_before + before_holdings + dividend_income + bonus_value
+                          if cash_before is not None and before_known and dividend_income is not None
+                          and bonus_value is not None else None)
             prices = snapshot["execution_prices"]
             event_realized: Decimal | None = Decimal("0")
             if prices is None:
@@ -3770,8 +3923,8 @@ def get_portfolio_performance(
                         mark_problem(f"Kas snapshot {snapshot['id']} tidak cocok dengan arus BUY/SELL dari selisih lot dan harga eksekusi.")
                     else:
                         cash_balance = next_cash
-            if not is_backtest and prices is not None and realized_pnl is not None:
-                # A live PATCH is a cost-basis correction, not a cash flow.
+            if (not is_backtest or nominal_backtest) and prices is not None and realized_pnl is not None:
+                # PATCH corrects the remaining cost basis after snapshot trades.
                 # Apply it after this snapshot's trades, so a later edit
                 # cannot rewrite realized P/L on the same rebalance event.
                 for ticker, data in snapshot["positions"].items():
@@ -3787,21 +3940,21 @@ def get_portfolio_performance(
                     edited_total = shares * _money(purchase)
                     reference_total = shares * _money(reference)
                     if (snapshot['manual_cost_basis'].get(ticker) == purchase or
-                        (abs(_money(item_total) - edited_total) <= tolerance and
+                        (not is_backtest and abs(_money(item_total) - edited_total) <= tolerance and
                          abs(edited_total - reference_total) > tolerance)):
                         cost_basis[ticker] = _money(purchase)
             positions = next_positions
             after_nav = None
-            if cash_balance is not None and dividend_income is not None and all(
+            if cash_balance is not None and dividend_income is not None and bonus_value is not None and all(
                 ticker in valid_tickers and pd.notna(df_price.at[timestamp, ticker]) for ticker in positions
             ):
-                after_nav = cash_balance + dividend_income + sum(
+                after_nav = cash_balance + dividend_income + bonus_value + sum(
                     lots * 100 * _money(df_price.at[timestamp, ticker]) for ticker, lots in positions.items()
                 )
             if active_snapshot_index > 0:
                 events.append({
                     "portfolio_id": snapshot["id"], "execution_date": day.isoformat(),
-                    "delta_lots": dict(sorted(delta.items())),
+                    "delta_lots": {code: float(qty) for code, qty in sorted(delta.items())},
                     "cash_before": float(cash_before) if cash_before is not None else None,
                     "capital_contribution": float(contribution),
                     "transaction_costs": float(fee),
@@ -3813,13 +3966,19 @@ def get_portfolio_performance(
                 })
             active_snapshot_index += 1
 
-        holdings_value = Decimal("0")
-        unrealized_pnl: Decimal | None = Decimal("0")
-        holdings_known = True
-        stale_tickers = []
+        holdings_value = bonus_value if bonus_value is not None else Decimal(0)
+        unrealized_pnl: Decimal | None = bonus_value
+        holdings_known = bonus_value is not None
+        stale_tickers = [ticker for ticker in pending_bonus if ticker not in actual_prices.columns
+                         or pd.isna(actual_prices.at[timestamp, ticker])]
+        valuation_gaps = bonus_price_gaps
         for ticker, lots in positions.items():
+            if nominal_backtest and ticker in split_affected:
+                holdings_known = False
+                unrealized_pnl = None
+                continue
             if ticker not in valid_tickers or pd.isna(df_price.at[timestamp, ticker]):
-                missing_price_tickers.append(ticker)
+                valuation_gaps.add(ticker)
                 holdings_known = False
                 unrealized_pnl = None
                 continue
@@ -3833,8 +3992,10 @@ def get_portfolio_performance(
                 unrealized_pnl = None
             else:
                 unrealized_pnl += market_value - lots * 100 * basis
-        if not holdings_known:
-            mark_problem(f"Harga valuasi tidak tersedia pada {day}; NAV hari itu tidak dapat dihitung.")
+        for ticker in sorted(valuation_gaps - reported_valuation_gaps):
+            missing_price_tickers.append(ticker)
+            mark_problem(f"Harga valuasi {ticker} pertama kali tidak tersedia pada {day}.")
+        reported_valuation_gaps.update(valuation_gaps)
         nav_excluding_dividends = cash_balance + holdings_value if cash_balance is not None and holdings_known else None
         nav = (nav_excluding_dividends + dividend_income
                if nav_excluding_dividends is not None and dividend_income is not None else None)
@@ -3856,7 +4017,11 @@ def get_portfolio_performance(
             "capital_contribution": day_contributions,
             "total_contributions": total_contributions,
             "realized_pnl_cumulative": realized_pnl, "unrealized_pnl": unrealized_pnl,
-            "stale_price_tickers": sorted(stale_tickers),
+            "stale_price_tickers": sorted(set(stale_tickers)),
+            "estimated_price_tickers": ([ticker for ticker in sorted(positions.keys() | pending_bonus.keys())
+                                         if ticker in estimated_prices and estimated_prices.at[timestamp, ticker]]
+                                        if estimated_prices is not None else []),
+            "bonus_share_receivable": bonus_value,
             "unreconciled_split_tickers": sorted(split_affected),
         })
         prior_nav = nav
@@ -3931,6 +4096,8 @@ def get_portfolio_performance(
             "dividend_income": float(row["dividend_income"]) if pd.notna(row["dividend_income"]) else None,
             "dividend_income_cumulative": float(row["dividend_income_cumulative"]) if pd.notna(row["dividend_income_cumulative"]) else None,
             "dividend_receivable": float(row["dividend_receivable"]) if pd.notna(row["dividend_receivable"]) else None,
+            **({"bonus_share_receivable": float(row["bonus_share_receivable"])
+                if pd.notna(row["bonus_share_receivable"]) else None} if nominal_backtest else {}),
             "daily_return": float(row["daily_return"]) if pd.notna(row["daily_return"]) else None,
             "portfolio_return": float(row["portfolio_return"]) if pd.notna(row["portfolio_return"]) else None,
             "capital_contribution": float(row["capital_contribution"]),
@@ -3938,6 +4105,7 @@ def get_portfolio_performance(
             "realized_pnl_cumulative": float(row["realized_pnl_cumulative"]) if pd.notna(row["realized_pnl_cumulative"]) else None,
             "unrealized_pnl": float(row["unrealized_pnl"]) if pd.notna(row["unrealized_pnl"]) else None,
             "stale_price_tickers": row["stale_price_tickers"],
+            "estimated_price_tickers": row["estimated_price_tickers"],
             "unreconciled_split_tickers": row["unreconciled_split_tickers"],
             "ihsg_return": float(ihsg) if ihsg is not None and pd.notna(ihsg) else None,
             "ihsg_observed": timestamp in benchmark_observed_dates,
@@ -3963,8 +4131,12 @@ def get_portfolio_performance(
         "requested_start_date": requested_start.isoformat(),
         "start_date_adjusted": actual_start != requested_start,
         "end_date": df_price.index.max().date().isoformat(),
-        "holdings": {ticker: lots for ticker, lots in sorted(final_state.items()) if lots > 0},
+        "holdings": {ticker: float(lots) for ticker, lots in sorted(final_state.items()) if lots > 0},
+        **({"holdings_shares": {ticker: (float(lots * 100) if ticker not in split_affected else None)
+                                for ticker, lots in sorted(final_state.items()) if lots > 0}}
+           if nominal_backtest else {}),
         "missing_price_tickers": sorted(set(missing_price_tickers)),
+        "estimated_price_sessions": sum(bool(point["estimated_price_tickers"]) for point in series),
         "root_portfolio_id": str(lineage[0].id),
         "evaluated_portfolio_id": str(portfolio.id),
         "benchmark_series": [{"date": day.isoformat(),
@@ -3973,8 +4145,10 @@ def get_portfolio_performance(
         "rebalance_events": events,
         "accounting_status": accounting_status,
         "price_accounting_status": price_accounting_status,
-        "split_check_status": "local_archive" if is_backtest else "unavailable_live_ledger",
+        "split_check_status": (("local_archive_partial" if split_affected else "local_archive_reconciled") if nominal_backtest else
+                               "local_archive" if is_backtest else "unavailable_live_ledger"),
         "accounting_reasons": reasons,
+        "price_accounting_reasons": price_reasons,
         "initial_capital": float(initial_capital),
         "total_contributions": float(total_contributions),
         "final_nav": final_row["portfolio_value"] if final_row else None,
@@ -3996,14 +4170,19 @@ def get_portfolio_performance(
         "dividend_data": dividend_data,
         "dividend_policy": {"recognition": "ex_date_accrual", "payment_dates_available": False,
                             "cash_payments_modeled": False, "reinvested": False, "tax_modeled": False},
+        **({"rights_issue_policy": BACKTEST_RIGHTS_POLICY, "rights_issue_events": rights_issue_events}
+           if nominal_backtest else {}),
         "transaction_costs": float(cumulative_transaction_costs) if accounting_status == "verified" else None,
         "accounting_limitations": [
             "Setoran pada snapshot rebalance tercatat sebagai arus dana eksternal dan dikeluarkan dari return; setoran live yang masih menunggu rebalance belum masuk NAV. Penarikan belum dimodelkan.",
-            "Biaya transaksi memakai nilai tersimpan pada setiap snapshot (default nol untuk snapshot lama); pajak dan corporate action selain dividen tunai belum dimodelkan.",
+            "Biaya transaksi memakai nilai tersimpan pada setiap snapshot (default nol untuk snapshot lama); pajak dan penyelesaian delisting belum dimodelkan.",
+            *(["HMETD yang teridentifikasi dicatat dengan nilai nol dan dibiarkan kedaluwarsa. Hak tidak dijual atau ditebus dan tidak menambah saham atau mengubah kas."]
+              if nominal_backtest else ["Pencatatan HMETD berlaku untuk backtest berbasis harga nominal."]),
+            "Saham bonus dengan rasio dan jadwal terverifikasi dinilai sebagai hak sejak ex-date. Saham menjadi tersedia untuk transaksi pada tanggal distribusi.",
             "Dividen bruto memakai event dalam arsip lokal dan kepemilikan sebelum ex-date. Tanggal pembayaran tidak tersedia: pendapatan ditahan sebagai piutang dalam NAV, tidak menambah kas transaksi dan tidak direinvestasikan. Kelengkapan arsip dan penyesuaian nominal akibat stock split perlu diperiksa terhadap sumber.",
-            "Valuasi memakai raw Close; cost basis backtest dihitung weighted-average dari harga eksekusi, sedangkan harga_beli yang diubah pengguna menjadi koreksi basis live tanpa mengubah kas.",
+            "Koreksi harga beli memperbarui basis biaya posisi aktif. Harga eksekusi, kas, dan NAV tetap mengikuti transaksi dan valuasi yang tercatat.",
             "Backtest mengambil keputusan dari data sampai sesi sebelumnya lalu mensimulasikan eksekusi pada Close sesi efektif; event dengan kas tidak cukup ditolak.",
-            "Harga valuasi terakhir dapat diteruskan maksimum tujuh hari kalender; setelah itu NAV tidak dilaporkan tanpa harga baru.",
+            "Live meneruskan harga valuasi hingga tujuh hari kalender. Backtest menandai harga yang diteruskan atau belum terverifikasi.",
         ],
         "series": series,
     }

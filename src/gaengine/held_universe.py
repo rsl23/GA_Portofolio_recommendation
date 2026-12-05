@@ -6,6 +6,7 @@ import pandas as pd
 
 from .market_data import MarketData
 from .profile_policy import ProfileFeatures
+from src.preprocessing.historical_prices import historical_prices
 
 logger = logging.getLogger(__name__)
 
@@ -16,8 +17,8 @@ class HeldHistoryUnavailableError(ValueError):
         self.ticker = ticker
 
 
-def extend_with_holdings(data,old_lots,history,sectors=None,*,allow_untraded_signal=False):
-    """history: raw Close indexed by sessions, columns = ticker, <= price_date.
+def extend_with_holdings(data,old_lots,history,sectors=None,*,allow_untraded_signal=False,trade_marks=None):
+    """history: analytical closes indexed by sessions, columns = ticker, <= price_date.
 
     No price before the start of the return window means insufficient history.
     In delayed-execution mode, known trade marks can carry through suspensions.
@@ -49,7 +50,7 @@ def extend_with_holdings(data,old_lots,history,sectors=None,*,allow_untraded_sig
         if not allow_untraded_signal and (pd.Timestamp(data.price_date) not in history.index or pd.isna(history.at[pd.Timestamp(data.price_date),c])):
             raise HeldHistoryUnavailableError(c, f'Harga sinyal holdings {c} tidak tersedia.')
         returns.append(filled.pct_change(fill_method=None).fillna(0).to_numpy())
-        prices.append(float(filled.iloc[-1])*100)
+        prices.append((float(filled.iloc[-1]) if trade_marks is None else trade_marks[c][0]) * 100)
     codes=data.stock_codes+outside
     R=np.vstack([data.returns,*returns])
     features=None
@@ -102,16 +103,16 @@ def load_held_universe(data,old_lots,data_dir,sector_map=None,*,allow_untraded_s
     outside=sorted(set(old_lots)-set(data.stock_codes))
     if not outside:return extend_with_holdings(data,old_lots,pd.DataFrame())
     if data.return_dates is None:raise ValueError('Cache MarketData tidak memuat tanggal return; muat ulang.')
-    bars=pd.read_parquet(data_dir/'Master_OHLCV_15Tahun.parquet',
-        filters=[('Ticker','in',[c+'.JK' for c in outside]),
-                 ('Date','<=',pd.Timestamp(data.price_date))],columns=['Date','Ticker','Close','Volume'])
-    bars['Date']=pd.to_datetime(bars.Date)
-    bars = bars.loc[bars.Date.le(pd.Timestamp(data.price_date))].copy()
-    bars['Ticker']=bars.Ticker.str.removesuffix('.JK')
+    archive = historical_prices(data_dir / 'Master_OHLCV_15Tahun.parquet')
+    bars = archive.bars(tickers=outside, end=data.price_date)
+    marks = archive.trade_marks(outside, data.price_date)
+    start = min(pd.DatetimeIndex(data.return_dates)).date()
     # In delayed-execution mode carry past trades for valuation, independently
     # of today's volume. Future prices must never enter the signal history.
     notes = dict(data.held_history_diagnostics or {})
     for c in outside:
+        if c not in marks or archive.uncertain_between(c, start, data.price_date):
+            raise HeldHistoryUnavailableError(c, f'Basis harga historis {c} belum pasti pada {data.price_date}.')
         rows = bars.loc[bars.Ticker == c].sort_values('Date')
         signal_evidence = _held_signal_evidence(
             rows, data.price_date, c, allow_untraded_signal)
@@ -124,10 +125,10 @@ def load_held_universe(data,old_lots,data_dir,sector_map=None,*,allow_untraded_s
         bars = bars.loc[pd.to_numeric(bars.Volume, errors='coerce').gt(0)
                         & pd.to_numeric(bars.Close, errors='coerce').gt(0)
                         & np.isfinite(pd.to_numeric(bars.Close, errors='coerce'))]
-    history=bars.pivot_table(index='Date',columns='Ticker',values='Close',aggfunc='last')
+    history=bars.pivot_table(index='Date',columns='Ticker',values='Analysis Close',aggfunc='last')
     extended = extend_with_holdings(data,old_lots,history,sector_map,
-                                    allow_untraded_signal=allow_untraded_signal)
-    extended = _load_historical_held_fundamentals(extended, data, outside, data_dir)
+                                    allow_untraded_signal=allow_untraded_signal, trade_marks=marks)
+    extended = _load_historical_held_fundamentals(extended, data, outside, data_dir, archive)
     for code in outside:
         index = extended.stock_codes.index(code)
         notes[code].update(
@@ -137,7 +138,7 @@ def load_held_universe(data,old_lots,data_dir,sector_map=None,*,allow_untraded_s
     return replace(extended, held_history_diagnostics=notes)
 
 
-def _load_historical_held_fundamentals(extended, reference, outside, data_dir):
+def _load_historical_held_fundamentals(extended, reference, outside, data_dir, archive):
     """Hydrate HOLD/REDUCE positions independently of the BUY universe.
 
     Preserve candidate scores and BUY eligibility. New scores use the same
@@ -161,7 +162,7 @@ def _load_historical_held_fundamentals(extended, reference, outside, data_dir):
     positions = [extended.stock_codes.index(code) for code in outside]
     prices = pd.Series(extended.prices_per_lot[positions] / 100, index=outside)
     try:
-        dividends = _load_dividend_yields(outside, extended.price_date, prices,
+        dividends = _load_dividend_yields(outside, extended.price_date, prices, archive=archive,
                                           dividend_file=data_dir / 'dividend_events_20_tahun.xlsx')
     except (OSError, ValueError, KeyError) as exc:
         logger.warning('Dividen historis posisi lama tidak tersedia pada %s: %s', extended.price_date, exc)

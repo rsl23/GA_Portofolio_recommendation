@@ -7,6 +7,7 @@ penalty. These stress scenarios are hypothetical, not a transaction replay.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from functools import lru_cache
@@ -209,7 +210,7 @@ def _longest_false_run(values: np.ndarray) -> int:
 
 def build_stress_evidence(ihsg: pd.Series, closes: pd.DataFrame,
                           volumes: pd.DataFrame, stock_codes: list[str], as_of: date,
-                          config: StressConfig = CONFIG) -> MarketStressData:
+                          config: StressConfig = CONFIG, *, uncertain_between=None) -> MarketStressData:
     # Cut all sources first. A future append must not change a historical score.
     cutoff = pd.Timestamp(as_of)
     closes = closes.copy()
@@ -240,7 +241,9 @@ def build_stress_evidence(ihsg: pd.Series, closes: pd.DataFrame,
             v = pd.to_numeric(volume[code], errors="coerce")
             valid = np.isfinite(p) & (p > 0)
             traded = valid & np.isfinite(v) & (v > 0)
-            if not valid.iloc[0] or not valid.iloc[-1]:
+            if uncertain_between is not None and uncertain_between(code, days[0].date(), days[-1].date()):
+                reasons[i][j] = "Basis harga berubah karena aksi korporasi yang belum direkonsiliasi."
+            elif not valid.iloc[0] or not valid.iloc[-1]:
                 reasons[i][j] = "Harga awal/akhir event tidak tersedia; histori belum lengkap."
             elif valid.mean() < config.min_price_coverage:
                 reasons[i][j] = "Kelengkapan harga selama event kurang dari batas minimum."
@@ -263,19 +266,20 @@ def build_stress_evidence(ihsg: pd.Series, closes: pd.DataFrame,
 
 @lru_cache(maxsize=1)
 def _read_archives(price_path: str, price_mtime: int, context_path: str,
-                   context_mtime: int) -> tuple[pd.Series, pd.DataFrame, pd.DataFrame]:
-    stocks = pd.read_parquet(price_path, columns=["Date", "Ticker", "Close", "Volume"])
-    stocks["Date"] = pd.to_datetime(stocks["Date"])
-    stocks["Ticker"] = stocks["Ticker"].str.removesuffix(".JK")
+                   context_mtime: int) -> tuple[pd.Series, pd.DataFrame, pd.DataFrame, Callable[[str, date, date], bool]]:
+    from src.preprocessing.historical_prices import historical_prices
+
+    archive = historical_prices(price_path)
+    stocks = archive.bars()
     # The market calendar must not include carried-forward holiday bars.
     traded_days = set(stocks.loc[pd.to_numeric(stocks["Volume"], errors="coerce") > 0, "Date"])
     stocks = stocks[stocks["Date"].isin(traded_days)]
-    closes = stocks.pivot_table(index="Date", columns="Ticker", values="Close", aggfunc="last").sort_index()
+    closes = stocks.pivot(index="Date", columns="Ticker", values="Analysis Close").sort_index()
     volumes = stocks.pivot_table(index="Date", columns="Ticker", values="Volume", aggfunc="last").sort_index()
     context = pd.read_parquet(context_path, columns=["Date", "Ticker", "Close"],
                               filters=[("Ticker", "==", "^JKSE")])
     index = pd.Series(context["Close"].to_numpy(), index=pd.to_datetime(context["Date"])).sort_index()
-    return index[index.index.isin(traded_days)], closes, volumes
+    return index[index.index.isin(traded_days)], closes, volumes, archive.uncertain_between
 
 
 def load_market_stress(stock_codes: list[str], as_of: date, data_dir: Path,
@@ -283,12 +287,14 @@ def load_market_stress(stock_codes: list[str], as_of: date, data_dir: Path,
     try:
         prices = data_dir / "Master_OHLCV_15Tahun.parquet"
         context = data_dir / "Master_Market_Context_15Tahun.parquet"
-        ihsg, closes, volumes = _read_archives(str(prices), prices.stat().st_mtime_ns,
-                                             str(context), context.stat().st_mtime_ns)
+        ihsg, closes, volumes, uncertain_between = _read_archives(
+            str(prices), prices.stat().st_mtime_ns, str(context), context.stat().st_mtime_ns,
+        )
         # Limit columns before copying frames for each decision; cached archives
         # remain immutable and all date filtering still happens before detection.
         return build_stress_evidence(ihsg, closes.reindex(columns=stock_codes),
-                                     volumes.reindex(columns=stock_codes), stock_codes, as_of, config)
+                                     volumes.reindex(columns=stock_codes), stock_codes, as_of, config,
+                                     uncertain_between=uncertain_between)
     except (OSError, ValueError, KeyError, ImportError) as exc:
         return MarketStressData(stock_codes, as_of, None, [], np.empty((0, len(stock_codes))), [],
                                 "unavailable", f"Arsip stress tidak dapat dibaca: {exc}",

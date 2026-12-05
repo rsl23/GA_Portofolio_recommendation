@@ -1,4 +1,4 @@
-"""Owner corrections to the latest live position snapshot, without new cash flows."""
+"""Owner corrections to live holdings and initial backtest fills."""
 import math
 from datetime import datetime, timezone
 from uuid import UUID
@@ -7,6 +7,73 @@ from src.backend.models.portofolios import Portofolio
 from src.backend.models.portofolio_items import PortofolioItem
 from src.backend.controller import portfolio_controller as pc
 from src.gaengine.guarded_rebalance import transaction_account
+
+
+def correct_initial_backtest_trade(db, user_id, portfolio_id, ticker, body):
+    try:
+        owner, identifier = UUID(user_id), UUID(portfolio_id)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise pc.ItemNotFoundError("Portofolio tidak ditemukan.") from exc
+    try:
+        portfolio = pc._resolve_action_portfolio(db, owner, identifier, backtest=True)
+    except pc.PortfolioNotFoundError as exc:
+        raise pc.ItemNotFoundError("Portofolio tidak ditemukan.") from exc
+    if (portfolio.status_portofolio != pc.STATUS_ACTIVE_BACKTEST or portfolio.parent_portofolio_id
+            or not pc._uses_nominal_backtest_prices(portfolio)):
+        raise ValueError("Koreksi transaksi tersedia untuk portofolio awal backtest aktif sebelum rebalance.")
+
+    items = {code: item for item, code in pc._query_items_with_ticker(db, identifier)}
+    item = items.get(ticker)
+    if item is None:
+        raise pc.ItemNotFoundError("Saham tidak ditemukan di snapshot awal.")
+    if item.jumlah_lot != body.expected_lots:
+        raise ValueError("Jumlah lot sudah berubah. Muat ulang portofolio sebelum menyimpan.")
+    price, quantity = body.harga_beli, body.jumlah_lot
+    purchase_value = quantity * 100 * price
+    if not math.isfinite(purchase_value) or purchase_value * 100 > 2**53 - 1:
+        raise ValueError("Total harga beli terlalu besar untuk dicatat dengan akurat.")
+    metadata = dict(portfolio.rebalance_metadata or {})
+    if portfolio.transaction_costs and "buy_fee_rate" not in metadata:
+        raise ValueError("Tarif biaya beli pada snapshot awal tidak tersedia.")
+    buy_fee = metadata.get("buy_fee_rate", 0.)
+    prices = {code: float(value) for code, value in (portfolio.execution_prices or {}).items()}
+    current = {code: row.jumlah_lot for code, row in items.items() if row.jumlah_lot > 0}
+    cash, fees = transaction_account({}, current, prices, portfolio.budget, buy_fee, 0.)
+    if (not math.isclose(cash, portfolio.sisa_budget, abs_tol=.05, rel_tol=0)
+            or not math.isclose(fees, float(portfolio.transaction_costs or 0), abs_tol=.05, rel_tol=0)):
+        raise ValueError("Rincian pembelian awal tidak cocok dengan kas atau biaya yang tersimpan.")
+    current.pop(ticker, None)
+    if quantity:
+        current[ticker] = quantity
+        prices[ticker] = price
+    if not current:
+        raise ValueError("Portofolio awal harus memiliki minimal satu posisi.")
+    try:
+        cash, fees = transaction_account({}, current, prices, portfolio.budget, buy_fee, 0.)
+    except ValueError as exc:
+        if str(exc) == "Kas setelah biaya transaksi negatif.":
+            raise ValueError("Modal tidak cukup pada harga beli dan jumlah lot ini. Kurangi jumlah lot.") from exc
+        raise
+
+    item.jumlah_lot, item.harga_beli, item.total_investasi = quantity, price, purchase_value
+    total = sum(row.jumlah_lot * 100 * row.harga_acuan for row in items.values())
+    for row in items.values():
+        row.bobot_persentase = row.jumlah_lot * 100 * row.harga_acuan / total * 100
+    portfolio.total_terpakai, portfolio.sisa_budget, portfolio.transaction_costs = total, cash, fees
+    portfolio.execution_prices = {code: str(prices[code]) for code in sorted(current)}
+    manual_basis = {**(metadata.get("manual_cost_basis") or {})}
+    manual_basis.pop(ticker, None)
+    corrections = {**(metadata.get("manual_initial_trade_corrections") or {}),
+                   ticker: {"lots": quantity, "price_per_share": price}}
+    portfolio.rebalance_metadata = {
+        **metadata, "holdings_edited": True, "holdings_edited_at": datetime.now(timezone.utc).isoformat(),
+        "manual_cost_basis": manual_basis, "manual_initial_trade_corrections": corrections,
+        "execution_transaction_costs": fees, "execution_delta_lots": current,
+    }
+    db.flush()
+    result = pc._to_portfolio_response(db, portfolio)
+    db.commit()
+    return result
 
 
 def update_live_holding(db, user_id, portfolio_id, ticker, body):
