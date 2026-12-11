@@ -3424,9 +3424,27 @@ def get_portfolio_performance(
     if backtest and not is_backtest:
         raise PortfolioNotFoundError("Portofolio live tidak dapat dihitung sebagai backtest.")
     lineage = _portfolio_lineage(db, portfolio, user_uuid)
+    execution_dates = [
+        _as_date(node.execution_date) if node.execution_date is not None else _snapshot_date(node)
+        for node in lineage
+    ]
+    if not execution_dates:
+        raise PortfolioNotFoundError("Rantai portofolio kosong.")
+    if any(left > right for left, right in zip(execution_dates, execution_dates[1:])):
+        raise PortfolioNotFoundError("Tanggal eksekusi rantai portofolio tidak berurutan.")
+    if end_date is not None:
+        if is_backtest:
+            snapshot_count = sum(day <= end_date for day in execution_dates)
+            if not snapshot_count:
+                raise PortfolioNotFoundError("Tanggal akhir lebih awal dari pembentukan portofolio.")
+            lineage = lineage[:snapshot_count]
+            execution_dates = execution_dates[:snapshot_count]
+        elif end_date < execution_dates[-1]:
+            raise PortfolioNotFoundError("end_date lebih awal dari snapshot portofolio yang diminta.")
+    evaluated_portfolio = lineage[-1]
     snapshots = [
         {
-            "date": _as_date(node.execution_date) if node.execution_date is not None else _snapshot_date(node),
+            "date": execution_date,
             "requested_date": _snapshot_date(node),
             "id": str(node.id),
             "budget": float(node.budget),
@@ -3438,14 +3456,8 @@ def get_portfolio_performance(
             "transaction_costs": float(getattr(node, "transaction_costs", 0) or 0),
             "manual_cost_basis": (getattr(node, 'rebalance_metadata', None) or {}).get('manual_cost_basis', {}),
         }
-        for node in lineage
+        for node, execution_date in zip(lineage, execution_dates)
     ]
-    if not snapshots:
-        raise PortfolioNotFoundError("Rantai portofolio kosong.")
-    if any(left["date"] > right["date"] for left, right in zip(snapshots, snapshots[1:])):
-        raise PortfolioNotFoundError("Tanggal eksekusi rantai portofolio tidak berurutan.")
-    if end_date is not None and end_date < snapshots[-1]["date"]:
-        raise PortfolioNotFoundError("end_date lebih awal dari snapshot portofolio yang diminta.")
 
     # Item windows are half-open. A historical snapshot must not be valued
     # after its positions were closed by a later rebalance that the requested
@@ -3470,7 +3482,7 @@ def get_portfolio_performance(
     if not stock_ids:
         # A manually corrected root can be entirely cash. Keep its original
         # quote universe only to obtain observed valuation sessions, not positions.
-        zero_items = _query_items_with_ticker(db, portfolio.id)
+        zero_items = _query_items_with_ticker(db, evaluated_portfolio.id)
         stock_ids = [item.stock_id for item, _ in zero_items]
         stock_id_to_ticker = {str(item.stock_id): code for item, code in zero_items}
 
@@ -4138,7 +4150,7 @@ def get_portfolio_performance(
         "missing_price_tickers": sorted(set(missing_price_tickers)),
         "estimated_price_sessions": sum(bool(point["estimated_price_tickers"]) for point in series),
         "root_portfolio_id": str(lineage[0].id),
-        "evaluated_portfolio_id": str(portfolio.id),
+        "evaluated_portfolio_id": str(evaluated_portfolio.id),
         "benchmark_series": [{"date": day.isoformat(),
                               "close": float(benchmark_prices[day]) if day in benchmark_prices else None}
                              for day in sorted(market_session_dates or benchmark_observed_dates)],

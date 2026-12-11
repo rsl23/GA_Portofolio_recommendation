@@ -102,7 +102,8 @@ def bear_impact_endpoint(portfolio_id: str, body: BearImpactRequest,
             end_date=body.end_date,backtest=True)
     except PortfolioNotFoundError as exc:
         raise HTTPException(404,str(exc)) from exc
-    portfolio = db.query(Portofolio).filter(Portofolio.id==UUID(portfolio_id)).first()
+    evaluated_id = performance.get("evaluated_portfolio_id", portfolio_id)
+    portfolio = db.query(Portofolio).filter(Portofolio.id == UUID(evaluated_id)).first()
     try:
         result = evaluate_bear_impact(db,portfolio,performance,**body.model_dump())
     except AllocationReplayUnavailable as exc:
@@ -129,7 +130,8 @@ def portfolio_evaluation_endpoint(
     except PortfolioNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     # Ownership is enforced by the same performance ledger used by the chart.
-    portfolio = db.query(Portofolio).filter(Portofolio.id == UUID(portfolio_id)).first()
+    evaluated_id = performance.get("evaluated_portfolio_id", portfolio_id)
+    portfolio = db.query(Portofolio).filter(Portofolio.id == UUID(evaluated_id)).first()
     try:
         selected_profile = comparison_profile or portfolio.risk_profile
         saved_cap = snapshot_profile_cap(getattr(portfolio, "rebalance_metadata", None), selected_profile)
@@ -655,7 +657,10 @@ def portofolio_performance_endpoint(
     membatasi masa berlaku snapshot. NAV = kas + lot aktif x 100 x raw Close
     + piutang dividen bruto. Dividen diakui sejak ex-date dari posisi sebelumnya;
     pembayaran/reinvestasi tidak diasumsikan tanpa tanggal pembayaran.
-    Untuk seluruh rangkaian rebalance, gunakan ID snapshot terakhir.
+    Untuk seluruh rangkaian rebalance, gunakan ID snapshot terakhir. Pada backtest,
+    end_date boleh sejak tanggal eksekusi snapshot awal dan hanya snapshot yang
+    telah berlaku sampai end_date yang masuk perhitungan. Jika end_date jatuh
+    di luar sesi valuasi, hasil berakhir pada sesi terakhir sebelum tanggal itu.
 
     Return tambahan (persen): twr_return_pct = total_return_pct (kompatibel),
     cash_return = NAV akhir - modal awal - setoran (Rupiah), cash_return_pct

@@ -38,6 +38,7 @@ from src.postprocessing.prompt_builder import build_narrative_prompt
 from src.postprocessing.verified_narrative import NarrativeText
 from src.postprocessing.portfolio_explanation import (
     build_portfolio_explanation, parse_portfolio_explanation, render_explanation_text,
+    recover_portfolio_explanation, unstructured_llm_prose,
 )
 from src.postprocessing.narrative_style import NARRATIVE_VERSION
 from src.postprocessing.cancellable_io import cancellable_io
@@ -336,8 +337,8 @@ def explain_portfolio(
 ) -> Optional[str]:
     """Request structured prose; preserve computed metrics and a legacy text form.
 
-    Jika OpenAI dinonaktifkan, gunakan fallback tanpa memanggil API. Jika OpenAI
-    gagal, OPENAI_RETURN_ERROR menentukan apakah error atau fallback dikembalikan.
+    Respons LLM tetap digunakan meskipun format perlu diperbaiki. Fallback
+    hanya digunakan saat layanan tidak tersedia atau tidak memberi respons.
     Konteks portofolio dan delta rebalancing diteruskan ke prompt seperti semula.
     """
     check_cancelled()
@@ -373,8 +374,8 @@ def explain_portfolio(
             extra_instruction=extra_instruction,
         )
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        logger.error("Gagal merakit prompt (%s) -> pakai fallback.", exc)
-        return fallback
+        logger.error("Gagal merakit prompt penjelasan LLM: %s", exc)
+        raise ValueError("Konteks penjelasan LLM belum dapat disiapkan.") from exc
 
     def verified_fallback():
         if fallback is not None:
@@ -409,6 +410,7 @@ def explain_portfolio(
         _deadline=deadline,
     )
     if draft and not draft.startswith(LLM_ERROR_PREFIX):
+        successful_drafts = [draft]
         explanation, issues = parse_portfolio_explanation(draft, prompt.context)
         if issues:
             logger.warning("Narasi OpenAI perlu koreksi: %s", "; ".join(issues))
@@ -423,17 +425,32 @@ def explain_portfolio(
                 reasoning_effort=OPENAI_REASONING_EFFORT,
                 _deadline=deadline,
             )
-            explanation, issues = parse_portfolio_explanation(
-                None if corrected and corrected.startswith(LLM_ERROR_PREFIX) else corrected, prompt.context,
-            )
+            if corrected and not corrected.startswith(LLM_ERROR_PREFIX):
+                successful_drafts.append(corrected)
+                explanation, issues = parse_portfolio_explanation(corrected, prompt.context)
             if issues:
-                logger.warning("Respons koreksi belum dapat digunakan: %s", "; ".join(issues))
+                logger.warning("Format respons LLM belum sesuai: %s; isi LLM tetap dipertahankan.", "; ".join(issues))
                 explanation = None
-        teks = render_explanation_text(explanation) if explanation else None
+        if explanation is None:
+            for response in reversed(successful_drafts):
+                explanation = recover_portfolio_explanation(response, prompt.context)
+                if explanation is not None:
+                    logger.info("Penjelasan LLM dipakai setelah penyesuaian format; tidak menggunakan template.")
+                    break
+        if explanation is not None:
+            teks = render_explanation_text(explanation)
+        else:
+            for response in reversed(successful_drafts):
+                teks = unstructured_llm_prose(response)
+                if teks:
+                    break
+            if not teks:
+                teks = "Respons LLM diterima, tetapi belum memuat penjelasan yang dapat ditampilkan."
+            logger.warning("Penjelasan disimpan sebagai teks LLM karena format terstruktur tidak tersedia; tidak menggunakan template.")
     else:
         teks = draft
     if not teks:
-        logger.warning("OpenAI gagal/kosong atau narasi belum valid -> pakai narasi fakta terverifikasi.")
+        logger.warning("OpenAI tidak mengembalikan respons -> pakai narasi fakta terverifikasi.")
         return verified_fallback()
     if teks.startswith(LLM_ERROR_PREFIX):
         logger.error("%s", teks)

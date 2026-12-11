@@ -121,6 +121,9 @@ def _stress_details(candidate, config, allocations):
         evidence.events, scored["event_returns_for_scoring"], scored.get("absolute_losses", ()),
         scored.get("relative_losses", ()), scored.get("missing_exposure_by_event", ()),
     )]
+    # Signed averages describe relative performance, including episodes where the portfolio outperformed.
+    portfolio_return = float(np.mean([event["return_model"] for event in events])) if events else None
+    ihsg_return = float(np.mean([event["return_ihsg"] for event in events])) if events else None
     return {
         "risiko": scored["risk"],
         "cakupan": scored["evidence_coverage"],
@@ -129,6 +132,8 @@ def _stress_details(candidate, config, allocations):
         "bobot_mdd": config.mdd_residual_weight if events else 1.0,
         "arsip_terakhir": str(evidence.history_end) if evidence.history_end is not None else None,
         "event": events,
+        "rata_rata_return_portofolio": portfolio_return,
+        "rata_rata_return_ihsg": ihsg_return,
         "rata_rata_kerugian_absolut": float(np.mean(scored["absolute_losses"])) if events else None,
         "rata_rata_ketertinggalan_ihsg": float(np.mean(scored["relative_losses"])) if events else None,
     }

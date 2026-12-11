@@ -2,7 +2,7 @@
 from itertools import combinations
 import math
 
-NARRATIVE_VERSION = "portfolio_explanation_v18"
+NARRATIVE_VERSION = "portfolio_explanation_v27"
 
 RATIOS = (
     ("PER", "per_x", -1),

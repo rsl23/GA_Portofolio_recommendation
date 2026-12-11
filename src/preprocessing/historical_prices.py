@@ -12,13 +12,15 @@ import numpy as np
 import pandas as pd
 
 from src.preprocessing.historical_market_evidence import (
-    CASH_DIVIDENDS_ON_PRE_BONUS_SHARES, CORROBORATED_ACTIONS, VERIFIED_DIVIDENDS, VERIFIED_QUOTES,
+    ActionEvidence, CASH_DIVIDENDS_ON_PRE_BONUS_SHARES, CORROBORATED_ACTIONS,
+    VERIFIED_DIVIDENDS, VERIFIED_QUOTES,
 )
 
 
 PRICE_FILE = Path(__file__).resolve().parents[2] / "data" / "Master_OHLCV_15Tahun.parquet"
+SPLIT_FILE = PRICE_FILE.with_name("stock_splits_2016_2026_08.parquet")
 FIRST_100_SHARE_SESSION = date(2014, 1, 6)
-BACKTEST_PRICE_BASIS = "historical_nominal_v2"
+BACKTEST_PRICE_BASIS = "historical_nominal_v3"
 BACKTEST_RIGHTS_POLICY = "expire_unexercised"
 SOURCE_COLUMNS = ["Date", "Ticker", "Close", "Volume", "Stock Splits"]
 
@@ -399,15 +401,58 @@ class HistoricalPrices:
         return marks
 
 
+def _load_action_evidence(split_file):
+    columns = ["ticker", "regular_start_date", "old_shares", "new_shares",
+               "verification_status", "yahoo_archive_dates"]
+    splits = pd.read_parquet(split_file, columns=columns)
+    rows = splits.loc[splits["verification_status"].eq("official_date_and_ratio"), columns]
+    if rows.empty or rows.duplicated(["ticker", "regular_start_date"]).any():
+        raise HistoricalPriceError("Referensi stock split kosong atau memiliki tanggal/ticker duplikat.")
+    actions = {ticker: by_day.copy() for ticker, by_day in CORROBORATED_ACTIONS.items()}
+    aliases = []
+    for ticker, day, old, new, _, archive_days in rows.itertuples(index=False, name=None):
+        if not isinstance(ticker, str) or not ticker or pd.isna(day) or pd.isna(old) or pd.isna(new):
+            raise HistoricalPriceError("Referensi stock split memiliki ticker, tanggal, atau rasio kosong.")
+        if old <= 0 or new <= 0 or old == new or int(old) != old or int(new) != new:
+            raise HistoricalPriceError(f"Rasio stock split tidak valid untuk {ticker} pada {day}.")
+        by_day = actions.setdefault(ticker, {})
+        day = pd.Timestamp(day).date()
+        existing = by_day.get(day)
+        if existing and existing.kind not in {"split", "duplicate"}:
+            raise HistoricalPriceError(f"Stock split {ticker} pada {day} bertentangan dengan bukti aksi korporasi.")
+        by_day[day] = ActionEvidence("split", Fraction(int(new), int(old)))
+        if archive_days is not None:
+            for alias in archive_days:
+                alias = pd.Timestamp(alias).date()
+                if alias != day:
+                    aliases.append((ticker, alias))
+    official_days = {(ticker, pd.Timestamp(day).date())
+                     for ticker, day in rows[["ticker", "regular_start_date"]].itertuples(index=False, name=None)}
+    for ticker, day in aliases:
+        by_day = actions[ticker]
+        existing = by_day.get(day)
+        if (ticker, day) not in official_days and (existing is None or existing.kind == "split"):
+            by_day[day] = ActionEvidence("duplicate")
+    return actions
+
+
 @lru_cache(maxsize=1)
-def _load(path, size, modified_ns):
-    return HistoricalPrices(pd.read_parquet(path), verified_quotes=VERIFIED_QUOTES)
+def _load(path, size, modified_ns, split_file, split_size, split_modified_ns):
+    actions = _load_action_evidence(split_file) if split_file else CORROBORATED_ACTIONS
+    return HistoricalPrices(pd.read_parquet(path), corroborated_actions=actions, verified_quotes=VERIFIED_QUOTES)
 
 
 def historical_prices(path=None):
     path = Path(path or PRICE_FILE).resolve()
     stat = path.stat()
-    return _load(path, stat.st_size, stat.st_mtime_ns)
+    split_file = path.with_name(SPLIT_FILE.name)
+    try:
+        split_stat = split_file.stat()
+    except FileNotFoundError:
+        if path == PRICE_FILE.resolve():
+            raise HistoricalPriceError(f"Arsip stock split historis tidak ditemukan: {split_file}") from None
+        return _load(path, stat.st_size, stat.st_mtime_ns, None, None, None)
+    return _load(path, stat.st_size, stat.st_mtime_ns, split_file, split_stat.st_size, split_stat.st_mtime_ns)
 
 
 def credit_bonus_lots(positions, basis, ticker, lots):
