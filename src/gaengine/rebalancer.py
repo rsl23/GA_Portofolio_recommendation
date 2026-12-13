@@ -2,6 +2,7 @@
 Rebalancing helper functions.
 """
 from typing import List, Dict, Any, Tuple
+from decimal import Decimal
 import math
 
 
@@ -103,8 +104,8 @@ def compute_rebalance_deltas(
     old_weights: Dict[str, float],
     new_weights: Dict[str, float],
     eliminated_stocks: List[str],
-    old_cost_basis: Dict[str, float | None] | None = None,
-    execution_prices: Dict[str, float] | None = None,
+    old_cost_basis: Dict[str, float | Decimal | None] | None = None,
+    execution_prices: Dict[str, float | Decimal] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Computes the delta (Buy, Sell, Hold) for each stock.
@@ -123,12 +124,14 @@ def compute_rebalance_deltas(
         price = execution_prices.get(code)
         has_basis_and_price = (
             basis is not None and price is not None and
-            math.isfinite(basis) and basis > 0 and
+            math.isfinite(basis) and basis >= 0 and
             math.isfinite(price) and price > 0
         )
+        if has_basis_and_price:
+            basis, price = float(basis), float(price)
         unrealized_pct_before = (
             100.0 * (price / basis - 1.0)
-            if old_l > 0 and has_basis_and_price else None
+            if old_l > 0 and has_basis_and_price and basis > 0 else None
         )
         sold_lots = max(0, old_l - new_l)
         realized_pnl = (

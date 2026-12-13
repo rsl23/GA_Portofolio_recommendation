@@ -3367,9 +3367,9 @@ def _snapshot_date(portfolio: Portofolio) -> date:
 
 def _apply_position_snapshot(
     positions: dict[str, int],
-    cost_basis: dict[str, float | None],
+    cost_basis: dict[str, float | Decimal | None],
     next_positions: dict[str, int],
-    execution_prices: dict[str, float | None],
+    execution_prices: dict[str, float | Decimal | None],
     realized_pnl: float | None,
 ) -> tuple[dict[str, float | None], float | None]:
     """Apply a position snapshot using weighted-average cost basis.
@@ -3378,11 +3378,15 @@ def _apply_position_snapshot(
     price/cost basis makes P/L unknown (``None``), rather than reporting a
     financially misleading zero.
     """
-    next_basis = dict(cost_basis)
+    # Corporate-action accounting can supply Decimal bases for bonus shares.
+    # Snapshot returns and execution prices use float at this boundary.
+    next_basis = {ticker: float(basis) if basis is not None else None
+                  for ticker, basis in cost_basis.items()}
     for ticker in set(positions) | set(next_positions):
         previous_lots, current_lots = positions.get(ticker, 0), next_positions.get(ticker, 0)
         delta_lots = current_lots - previous_lots
-        price = execution_prices.get(ticker)
+        raw_price = execution_prices.get(ticker)
+        price = float(raw_price) if raw_price is not None else None
         if delta_lots < 0:
             basis = next_basis.get(ticker)
             if price is None or basis is None or realized_pnl is None:

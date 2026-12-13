@@ -21,10 +21,20 @@ class FitnessInputs:
         self.candidate_prices = dict(zip(data.stock_codes, prices))
         self.hybrid_old_prices = {**(config.old_prices_per_lot or {}), **self.candidate_prices}
         old = config.old_lots or {}
+        old_prices = config.old_prices_per_lot or {}
         self.old_alloc = np.asarray([old.get(code, 0) * prices[i]
                                     for i, code in enumerate(data.stock_codes)], dtype=float)
         # Preserve the original summation order, including held-only tickers.
-        self.turnover_codes = set(dict.fromkeys(data.stock_codes)) | set(old)
+        ticker_indices = {code: index for index, code in enumerate(data.stock_codes)}
+        self.turnover_rows = tuple(
+            (ticker_indices.get(code), int(old.get(code, 0)),
+             float(old_prices.get(code, self.candidate_prices.get(code, 0.0))))
+            for code in set(self.candidate_prices) | set(old)
+        ) if config.is_rebalance and old_prices else ()
+        self.correlation_pairs = {
+            count: np.triu_indices(count, k=1)
+            for count in range(2, min(config.max_stocks, len(prices)) + 1)
+        }
         yields = np.asarray(data.dividend_yields if data.dividend_yields is not None
                             else data.fundamental_metrics[:, 4], dtype=float)
         self.dividend_signals = np.where(np.isfinite(yields),

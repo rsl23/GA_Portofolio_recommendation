@@ -22,7 +22,8 @@ from .constrained_operators import (
 from .operators import tournament_select
 from .population import create_initial_population, create_rebalance_population
 from .profile_policy import ProfileConstraintError, ProfilePolicy, _project
-from .progress import report_candidates, report_generation
+from .progress import check_cancelled, report_candidates, report_generation
+from .fitness_batch import population_daily_statistics
 from .fitness_context import fitness_inputs_scope
 from .ga_config import RiskProfile
 
@@ -122,10 +123,14 @@ def metrics(config, lots, *, prices_per_lot=None):
         raise ProfileConstraintError("A profile requires a nonempty invested basket.")
     weights = allocation / allocation.sum()
     volatility = math.sqrt(max(0.0, float(weights @ features.covariance @ weights)))
-    ratio = volatility / features.benchmark_vol
     core = float(weights[features.core_mask].sum())
     stock = float(weights.max())
     sector = max(float(weights[group].sum()) for group in features.groups)
+    return _profile_measurement(config, features, limits, volatility, core, stock, sector)
+
+
+def _profile_measurement(config, features, limits, volatility, core, stock, sector, *, from_cuda=False):
+    ratio = volatility / features.benchmark_vol
     distances = {
         "min_vol_ratio": max(0.0, limits.min_vol_ratio - ratio),
         "max_vol_ratio": max(0.0, ratio - limits.volatility_ceiling),
@@ -133,6 +138,8 @@ def metrics(config, lots, *, prices_per_lot=None):
         "max_stock_weight": max(0.0, stock - limits.max_stock_weight),
         "max_sector_weight": max(0.0, sector - limits.max_sector_weight),
     }
+    if from_cuda and any(abs(distance - 1e-9) <= 1e-12 for distance in distances.values()):
+        return None  # Let the scalar implementation resolve borderline violations.
     return {
         "version": "composition_v2_experiment",
         "policy_version": ADAPTIVE_POLICY_VERSION if uses_adaptive_conservative(config) else POLICY_VERSION,
@@ -269,13 +276,19 @@ class ExperimentalChromosome(Chromosome):
         child.fitness = self.fitness
         return child
 
-    def evaluate_fitness(self, lots_override=None):
+    def _prepare_fitness(self, lots_override=None):
         self.profile_constraints_ok = False
         self.profile_metrics = None
-        base = super().evaluate_fitness(lots_override=lots_override)
+        return super()._prepare_fitness(lots_override)
+
+    def evaluate_fitness(self, lots_override=None):
+        return self._apply_profile_score(super().evaluate_fitness(lots_override))
+
+    def _apply_profile_score(self, base, result=None):
         if self.lots is None or not self.budget_ok or not self.diversification_ok:
             return base
-        result = metrics(self.config, self.lots)
+        if result is None:
+            result = metrics(self.config, self.lots)
         self.profile_metrics = result
         eligible = self.config.data.buy_eligible
         if eligible is not None and self.config.is_rebalance:
@@ -384,7 +397,24 @@ def _guided_genes(config, rng, reference=None):
     return genes.tolist()
 
 
-def _experimental_population(config, rng):
+def _evaluate_population(population, *, report_initial=False, cuda=None):
+    if not population:
+        return
+    config = population[0].config
+    candidates = [chromosome._prepare_fitness() for chromosome in population]
+    accelerated = cuda.evaluate(population, candidates) if cuda is not None else None
+    if accelerated is None:
+        accelerated = ((stats, None, None) for stats in population_daily_statistics(config, candidates))
+    for index, (chromosome, candidate, inputs) in enumerate(zip(population, candidates, accelerated)):
+        check_cancelled()
+        stats, cvar, profile = inputs
+        base = chromosome.fitness if candidate is None else chromosome._score_fitness(candidate, stats, cvar=cvar)
+        chromosome._apply_profile_score(base, profile)
+        if report_initial:
+            report_candidates(index + 1, len(population), evaluating=True)
+
+
+def _experimental_population(config, rng, cuda=None):
     factory = (create_rebalance_population if config.is_rebalance and
                config.old_weights is not None else create_initial_population)
     original = factory(config, rng)
@@ -400,9 +430,8 @@ def _experimental_population(config, rng):
             if guided is not None:
                 chrom.genes = guided
         repair_sparse(chrom, preserve_valid=True)
-        chrom.evaluate_fitness()
         population.append(chrom)
-        report_candidates(index + 1, len(original), evaluating=True)
+    _evaluate_population(population, report_initial=True, cuda=cuda)
     return population
 
 
@@ -421,8 +450,10 @@ def run(config):
 def _run(config):
     features, limits = _prepare(config)
     check_affordability(config)
+    from .fitness_cuda import initialize_cuda_batch
+    cuda = initialize_cuda_batch(config, features, limits, _profile_measurement)
     rng = np.random.default_rng(config.seed)
-    population = _experimental_population(config, rng)
+    population = _experimental_population(config, rng, cuda)
     history = []
     best_feasible = None
     closest = None
@@ -458,6 +489,7 @@ def _run(config):
         elites = population[:min(config.elitism_count, config.population_size - 1)]
         children = []
         while len(elites) + len(children) < config.population_size:
+            check_cancelled()
             a = tournament_select(population, config.tournament_size, rng)
             b = tournament_select(population, config.tournament_size, rng)
             if rng.random() < config.crossover_rate:
@@ -466,10 +498,10 @@ def _run(config):
                 offspring = (a.clone(), b.clone())
             for child in offspring:
                 sparse_portfolio_mutation(child, generation, config.generations, rng)
-                child.evaluate_fitness()
                 children.append(child)
                 if len(elites) + len(children) == config.population_size:
                     break
+        _evaluate_population(children, cuda=cuda)
         population = elites + children
     if best_feasible is None:
         detail = f" Profil {config.profile.value}: IHSG {features.benchmark_vol:.2%}."

@@ -26,6 +26,7 @@ import numpy as np
 
 from .decision_utility import candidate_utility, joint_horizon_returns
 from .hybrid_fitness import hybrid_cvar
+from .fitness_batch import PreparedCandidate, daily_statistics
 from .rebalancer import fit_buys_to_available_cash
 from .profile_policy import composition_metrics, repair_weights
 from .progress import check_cancelled
@@ -147,6 +148,11 @@ class Chromosome:
     # ------------------------------------------------------------------
     def evaluate_fitness(self, lots_override: Optional[np.ndarray] = None) -> float:
         """Score lots with the configured historical or research utility mode."""
+        candidate = self._prepare_fitness(lots_override)
+        return self.fitness if candidate is None else self._score_fitness(candidate)
+
+    def _prepare_fitness(self, lots_override=None):
+        """Resolve lots and feasibility before evaluating historical returns."""
         check_cancelled()
         cfg = self.config
         data = cfg.data
@@ -156,7 +162,7 @@ class Chromosome:
         s = w.sum()
         if s <= 1e-12:
             self.fitness = -cfg.death_penalty
-            return self.fitness
+            return None
         # Ini bagian normalisasi untuk mengubah bobot menjadi proporsional 1.0
         w = w / s
 
@@ -201,17 +207,13 @@ class Chromosome:
                 self.budget_ok = False
                 self.diversification_ok = False
                 self.fitness = -cfg.death_penalty
-                return self.fitness
+                return None
             lots = np.asarray([fitted.get(code, 0) for code in data.stock_codes], dtype=int)
             cost = float((lots * prices).sum())
 
         active = lots > 0
         n_active = int(active.sum())
         indices = np.where(active)[0]
-
-        budget_death = cfg.death_penalty if cost > budget else 0.0
-        div_death = (cfg.death_penalty
-                     if n_active < cfg.min_stocks or n_active > cfg.max_stocks else 0.0)
 
         self.lots = lots
         self.cost = float(cost)
@@ -223,7 +225,7 @@ class Chromosome:
         a_sum = alloc.sum()
         if a_sum <= 0:
             self.fitness = -cfg.death_penalty
-            return self.fitness
+            return None
         self.profile_metrics = composition_metrics(cfg, lots)
         self.profile_constraints_ok = (self.profile_metrics is None or self.profile_metrics['compliant'])
         if not self.profile_constraints_ok:
@@ -236,31 +238,46 @@ class Chromosome:
                          +max(0,m['max_sector_weight']-limits['max_sector_weight'])
                          +max(0,m['volatility_ratio']-limits['max_volatility_ratio']))
             self.fitness = -cfg.death_penalty*(1+violation)
-            return self.fitness
+            return None
         # Keep the residual cash at zero return. Normalising by invested
         # capital alone makes a nearly-all-cash candidate look as risky and
         # profitable as the fully invested version of the same holdings.
         baseline_mode = getattr(cfg, "fitness_mode", "rebalance_aware") == "baseline"
         portfolio_w = alloc / (a_sum if baseline_mode else budget)
+        return PreparedCandidate(alloc, a_sum, indices, portfolio_w)
+
+    def _score_fitness(self, candidate, statistics=None, *, cvar=None):
+        cfg = self.config
+        data = cfg.data
+        prepared = current_fitness_inputs(cfg)
+        alloc, a_sum, indices, portfolio_w = candidate
+        lots, n_active = self.lots, self.n_active
+        prices, budget = data.prices_per_lot, cfg.budget
+        budget_death = cfg.death_penalty if self.cost > budget else 0.0
+        div_death = cfg.death_penalty if not self.diversification_ok else 0.0
+        baseline_mode = cfg.fitness_mode == "baseline"
         aw = portfolio_w[indices]
 
-        # portfolio daily-return series
-        R = data.returns[indices]
-        p_daily = (R * aw[:, None]).sum(axis=0)
-        p_daily = p_daily[~np.isnan(p_daily) & ~np.isinf(p_daily)]
-        if p_daily.size == 0:
-            self.fitness = -cfg.death_penalty
-            return self.fitness
         lookthrough = bool(cfg.allow_cash and not baseline_mode and cfg.lookthrough_stock_risk)
-        # Cash lowers the realized portfolio drawdown, but must not make a
-        # concentrated, volatile stock basket look intrinsically low-risk.
-        stock_daily = ((R * (alloc[indices] / a_sum)[:, None]).sum(axis=0)
-                       if lookthrough else p_daily)
-        stock_daily = stock_daily[np.isfinite(stock_daily)]
+        if statistics is None:
+            returns = data.returns[indices]
+            daily = (returns * aw[:, None]).sum(axis=0)
+            daily = daily[np.isfinite(daily)]
+            if daily.size == 0:
+                self.fitness = -cfg.death_penalty
+                return self.fitness
+            portfolio_stats = daily_statistics(daily)
+            stock_stats = None
+            if lookthrough:
+                stock_daily = (returns * (alloc[indices] / a_sum)[:, None]).sum(axis=0)
+                stock_stats = daily_statistics(stock_daily[np.isfinite(stock_daily)])
+        else:
+            portfolio_stats, stock_stats = statistics
 
         # Sharpe ratio (annualised)
-        ret_ann = float(p_daily.mean()) * 252.0
-        vol_ann = float(p_daily.std()) * math.sqrt(252.0)
+        mean, deviation, drawdown = portfolio_stats
+        ret_ann = float(mean) * 252.0
+        vol_ann = float(deviation) * math.sqrt(252.0)
         sharpe = ((ret_ann - cfg.risk_free_rate) / vol_ann) if vol_ann > 1e-12 else 0.0
         # With an explicit cash gene, use the invested fraction's hurdle in
         # the search score. The reported Sharpe above remains the conventional
@@ -270,30 +287,24 @@ class Chromosome:
             (ret_ann - cfg.risk_free_rate * invested_fraction) / vol_ann
             if cfg.allow_cash and not baseline_mode and vol_ann > 1e-12 else sharpe
         )
-        if lookthrough:
-            stock_vol = float(stock_daily.std()) * math.sqrt(252.0)
-            score_sharpe = ((float(stock_daily.mean()) * 252.0 - cfg.risk_free_rate)
-                            / stock_vol) if stock_vol > 1e-12 else 0.0
-
-        # Maximum drawdown
-        eq = np.r_[1.0, np.cumprod(1.0 + p_daily)]
-        peak = np.maximum.accumulate(eq)
-        dd = (eq - peak) / np.maximum(peak, 1e-12)
-        mdd = float(dd.min()) if dd.size else 0.0
+        mdd = float(drawdown)
         if math.isnan(mdd):
             mdd = 0.0
         score_mdd = mdd
-        if lookthrough:
-            stock_equity = np.r_[1.0, np.cumprod(1.0 + stock_daily)]
-            stock_peak = np.maximum.accumulate(stock_equity)
-            score_mdd = float(((stock_equity - stock_peak) /
-                               np.maximum(stock_peak, 1e-12)).min())
+        if stock_stats is not None:
+            stock_mean, stock_deviation, stock_drawdown = stock_stats
+            stock_vol = float(stock_deviation) * math.sqrt(252.0)
+            score_sharpe = ((float(stock_mean) * 252.0 - cfg.risk_free_rate)
+                            / stock_vol) if stock_vol > 1e-12 else 0.0
+            score_mdd = float(stock_drawdown)
 
         # average pairwise correlation among active stocks
         avg_corr = 0.0
         if n_active >= 2:
             C = data.correlation[np.ix_(indices, indices)]
-            iu = np.triu_indices(len(indices), k=1)
+            iu = prepared.correlation_pairs.get(n_active) if prepared is not None else None
+            if iu is None:
+                iu = np.triu_indices(n_active, k=1)
             vals = C[iu[0], iu[1]]
             vals = vals[~np.isnan(vals)]
             if vals.size:
@@ -371,13 +382,19 @@ class Chromosome:
             old_lots = cfg.old_lots
             old_prices = getattr(cfg, 'old_prices_per_lot', None) or {}
             if old_prices:
-                new_lots = dict(zip(data.stock_codes, lots))
-                candidate_prices = prepared.candidate_prices if prepared is not None else dict(zip(data.stock_codes, data.prices_per_lot))
-                traded_value = sum(
-                    abs(int(new_lots.get(code, 0)) - int(old_lots.get(code, 0)))
-                    * float(old_prices.get(code, candidate_prices.get(code, 0.0)))
-                    for code in (prepared.turnover_codes if prepared is not None else set(new_lots) | set(old_lots))
-                )
+                if prepared is not None:
+                    traded_value = sum(
+                        abs((int(lots[index]) if index is not None else 0) - old_qty) * price
+                        for index, old_qty, price in prepared.turnover_rows
+                    )
+                else:
+                    new_lots = dict(zip(data.stock_codes, lots))
+                    candidate_prices = dict(zip(data.stock_codes, prices))
+                    traded_value = sum(
+                        abs(int(new_lots.get(code, 0)) - int(old_lots.get(code, 0)))
+                        * float(old_prices.get(code, candidate_prices.get(code, 0.0)))
+                        for code in set(new_lots) | set(old_lots)
+                    )
                 self.turnover_rate = float(traded_value / budget)
             elif getattr(cfg, 'old_weights', None) is not None:
                 # Compatibility for callers that have no previous price map.
@@ -427,7 +444,7 @@ class Chromosome:
 
         if cfg.fitness_policy == 'legacy_cvar_v1':
             try:
-                penalty, _, _, self.fitness_diagnostics = hybrid_cvar(cfg, lots)
+                penalty, _, _, self.fitness_diagnostics = hybrid_cvar(cfg, lots) if cvar is None else cvar
                 base = float(self.fitness)
                 self.fitness = base - penalty
                 self.fitness_diagnostics.update(legacy_score=base, utility=float(self.fitness))
