@@ -7,7 +7,7 @@ allocated to stock ``i`` (static index mapping).  Weights are normalised to
 sum to 1.0 and converted to BEI lots (floor) for realistic evaluation.  The
 chromosome computes its own multi-metric fitness:
 
-    Fitness = Sharpe - lambda*RiskComponent - MissingEvidencePenalty
+    Fitness = SharpeWeight*Sharpe - lambda*RiskComponent - MissingEvidencePenalty
               - gamma*AvgCorr + alpha*Fund
               + DividendBonus + MomentumBonus - TurnoverPenalty + RebalanceUtility
               + TotalNAVReturnReward (when cash allocation is enabled)
@@ -409,7 +409,7 @@ class Chromosome:
                 self.fitness = -cfg.death_penalty
         else:
             self.fitness = float(
-                score_sharpe
+                cfg.sharpe_weight * score_sharpe
                 - lam * risk_component
                 - self.market_stress_missing_penalty
                 - gamma * avg_corr

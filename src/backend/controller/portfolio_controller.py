@@ -11,7 +11,7 @@ import math
 from uuid import UUID
 
 import numpy as np
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from src.backend.models.users import User
@@ -25,6 +25,8 @@ from src.backend.models.schemas.portfolio_schema import (
     PortfolioResponse,
     PortfolioHistoryItem,
     PortfolioItem,
+    PortfolioListAllocation,
+    PortfolioListSnapshot,
     RebalanceSeriesGenerateRequest,
     RebalanceSeriesResponse,
     SkippedRebalanceStep,
@@ -178,10 +180,10 @@ def _backtest_untraded_tickers(tickers: set[str], execution_day: date) -> set[st
     return tickers - set(bars.loc[valid, "Ticker"])
 
 
-def _backtest_archive():
+def _backtest_archive(*, tickers=None):
     from src.gaengine.data_loader import PRICE_FILE
 
-    return historical_prices(PRICE_FILE)
+    return historical_prices(PRICE_FILE, tickers=tickers)
 
 
 def _backtest_adjust_positions(positions, basis, after, through, bonuses=()):
@@ -2185,13 +2187,19 @@ def _to_item_response(item: PortofolioItem, ticker: str) -> PortfolioItem:
     )
 
 
-def _query_items_with_ticker(db: Session, portofolio_id) -> list[tuple[PortofolioItem, str]]:
-    """Query item portofolio di-join ke stock_universe agar ticker tersedia untuk response."""
+def _items_with_ticker_query(db: Session):
     return (
         db.query(PortofolioItem, StockUniverse.ticker)
         .join(StockUniverse, PortofolioItem.stock_id == StockUniverse.id_stock)
-        .filter(PortofolioItem.portofolio_id == portofolio_id)
         .order_by(PortofolioItem.total_investasi.desc())
+    )
+
+
+def _query_items_with_ticker(db: Session, portofolio_id) -> list[tuple[PortofolioItem, str]]:
+    """Query item portofolio di-join ke stock_universe agar ticker tersedia untuk response."""
+    return (
+        _items_with_ticker_query(db)
+        .filter(PortofolioItem.portofolio_id == portofolio_id)
         .all()
     )
 
@@ -2200,6 +2208,7 @@ def _to_portfolio_response(
     db: Session, portofolio: Portofolio,
     replay_cache: dict | None = None,
     known_portfolios: dict | None = None,
+    known_items: dict[UUID, list[tuple[PortofolioItem, str]]] | None = None,
 ) -> PortfolioResponse:
     """Bangun PortfolioResponse dari satu baris Portofolio + item-itemnya.
 
@@ -2209,13 +2218,15 @@ def _to_portfolio_response(
     tidak merupakan BUY/SELL atau perubahan kas. Average beli snapshot
     rebalance dihitung ulang dari rantai transaksi agar data lama juga akurat.
     """
-    item_pairs = _query_items_with_ticker(db, portofolio.id)
+    item_pairs = (known_items[portofolio.id] if known_items is not None
+                  else _query_items_with_ticker(db, portofolio.id))
     items = [pair[0] for pair in item_pairs]
     average_buy_prices = (
         _rebalance_cost_basis(db, portofolio, portofolio.user_id,
                               replay_cache=replay_cache,
                               known_portfolios=known_portfolios,
-                              allow_legacy_reference=True)
+                              allow_legacy_reference=True,
+                              known_items=known_items)
         if getattr(portofolio, "is_rebalance", False) else None
     )
     allocations = [_to_item_response(item, ticker) for item, ticker in item_pairs]
@@ -2301,6 +2312,67 @@ def get_active_portfolio(db: Session, user_id: str, backtest: bool = False) -> P
     return _to_portfolio_response(db, portofolio)
 
 
+def _my_portfolio_snapshot_query(db: Session, user_uuid: UUID, backtest: bool, *columns):
+    statuses = _portfolio_snapshot_statuses(backtest)
+    return (
+        db.query(*columns)
+        .filter(Portofolio.user_id == user_uuid, Portofolio.status_portofolio.in_(statuses))
+        .order_by(Portofolio.created_at.desc(), Portofolio.id.desc())
+    )
+
+
+def _portfolio_snapshot_statuses(backtest: bool) -> tuple[str, str]:
+    return (
+        (STATUS_ACTIVE_BACKTEST, STATUS_REPLACED_BACKTEST)
+        if backtest
+        else (STATUS_ACTIVE, STATUS_REPLACED)
+    )
+
+
+def get_my_portfolio_summaries(
+    db: Session, user_id: str, backtest: bool = False,
+) -> list[PortfolioListSnapshot]:
+    """Read the fields needed for cards, series grouping, and historical ticker filters."""
+    user_uuid = _parse_user_uuid(user_id, db)
+    rows = _my_portfolio_snapshot_query(
+        db, user_uuid, backtest,
+        Portofolio.id, Portofolio.parent_portofolio_id, Portofolio.execution_date,
+        Portofolio.date_ref, Portofolio.created_at, Portofolio.status_portofolio,
+        Portofolio.is_list_active, Portofolio.name_portofolio, Portofolio.description,
+        Portofolio.risk_profile, Portofolio.budget,
+        Portofolio.rebalance_metadata["deferred_fill"].as_boolean().label("deferred_fill"),
+    ).all()
+    if not rows:
+        return []
+
+    allocations = {row.id: [] for row in rows}
+    items = (
+        db.query(PortofolioItem.portofolio_id, StockUniverse.ticker,
+                 PortofolioItem.jumlah_lot, PortofolioItem.bobot_persentase)
+        .join(StockUniverse, PortofolioItem.stock_id == StockUniverse.id_stock)
+        .filter(PortofolioItem.portofolio_id.in_(allocations))
+        .order_by(PortofolioItem.total_investasi.desc())
+        .all()
+    )
+    for portfolio_id, ticker, lots, weight in items:
+        allocations[portfolio_id].append(PortfolioListAllocation(
+            ticker=ticker, lots=lots, weight=(weight or 0.0) / 100.0,
+        ))
+    return [
+        PortfolioListSnapshot(
+            id=str(row.id),
+            parent_portofolio_id=str(row.parent_portofolio_id) if row.parent_portofolio_id else None,
+            execution_date=row.execution_date, date_ref=row.date_ref, created_at=row.created_at,
+            status_portofolio=row.status_portofolio, is_list_active=row.is_list_active,
+            name_portofolio=row.name_portofolio, description=row.description,
+            risk_profile=row.risk_profile, budget=row.budget,
+            rebalance_diagnostics={"deferred_fill": True} if row.deferred_fill is True else {},
+            allocations=allocations[row.id],
+        )
+        for row in rows
+    ]
+
+
 def get_all_my_portfolios(
     db: Session,
     user_id: str,
@@ -2327,32 +2399,57 @@ def get_all_my_portfolios(
     """
     user_uuid = _parse_user_uuid(user_id, db)
 
-    # Filter status sesuai mode: LIVE (active/replaced) vs BACKTEST (active/replaced _backtest)
-    status_targets = (
-        (STATUS_ACTIVE_BACKTEST, STATUS_REPLACED_BACKTEST)
-        if backtest
-        else (STATUS_ACTIVE, STATUS_REPLACED)
+    rows = _my_portfolio_snapshot_query(db, user_uuid, backtest, Portofolio).all()
+    logger.info(
+        "Mengambil %d portofolio %s untuk user %s.",
+        len(rows), "backtest" if backtest else "live", user_uuid,
     )
+    return _portfolio_responses(db, rows)
 
-    rows = (
-        db.query(Portofolio)
-        .filter(
-            Portofolio.user_id == user_uuid,
-            Portofolio.status_portofolio.in_(status_targets),
-        )
-        .order_by(Portofolio.created_at.desc(), Portofolio.id.desc())
+
+def get_my_portfolio_series(db: Session, user_id: str, portfolio_id: UUID) -> list[PortfolioResponse]:
+    """Load only the selected snapshot's series, including newer rebalances."""
+    user_uuid = _parse_user_uuid(user_id, db)
+    target = db.query(Portofolio).filter(
+        Portofolio.id == portfolio_id, Portofolio.user_id == user_uuid,
+    ).first()
+    if target is None:
+        return []
+    backtest = target.status_portofolio in _portfolio_snapshot_statuses(True)
+    statuses = _portfolio_snapshot_statuses(backtest)
+    if target.status_portofolio not in statuses:
+        return []
+
+    lineage = _portfolio_lineage(db, target, user_uuid)
+    if any(node.status_portofolio not in statuses for node in lineage):
+        return []
+    series = select(Portofolio.id).where(Portofolio.id == lineage[0].id).cte(recursive=True)
+    series = series.union(
+        select(Portofolio.id)
+        .join(series, Portofolio.parent_portofolio_id == series.c.id)
+        .where(Portofolio.user_id == user_uuid, Portofolio.status_portofolio.in_(statuses))
+    )
+    rows = _my_portfolio_snapshot_query(db, user_uuid, backtest, Portofolio).join(
+        series, series.c.id == Portofolio.id,
+    ).all()
+    return _portfolio_responses(db, rows)
+
+
+def _portfolio_responses(db: Session, rows: list[Portofolio]) -> list[PortfolioResponse]:
+    known_portfolios = {portofolio.id: portofolio for portofolio in rows}
+    if not known_portfolios:
+        return []
+    known_items = {portfolio_id: [] for portfolio_id in known_portfolios}
+    item_rows = (
+        _items_with_ticker_query(db)
+        .filter(PortofolioItem.portofolio_id.in_(known_portfolios))
         .all()
     )
-    logger.info(
-        "Mengambil %d portofolio %s untuk user %s (status: %s).",
-        len(rows), "backtest" if backtest else "live", user_uuid,
-        ", ".join(status_targets),
-    )
-
-    known_portfolios = {portofolio.id: portofolio for portofolio in rows}
+    for item, ticker in item_rows:
+        known_items[item.portofolio_id].append((item, ticker))
     replay_cache: dict = {}
     return [
-        _to_portfolio_response(db, portofolio, replay_cache, known_portfolios)
+        _to_portfolio_response(db, portofolio, replay_cache, known_portfolios, known_items)
         for portofolio in rows
     ]
 
@@ -3241,7 +3338,10 @@ def _portfolio_lineage(
 
 def _snapshot_positions(db: Session, portfolio_id: UUID) -> dict[str, dict]:
     """Read GA marks and identifiable live cost-basis edits."""
-    rows = _query_items_with_ticker(db, portfolio_id)
+    return _positions_from_items(_query_items_with_ticker(db, portfolio_id))
+
+
+def _positions_from_items(rows: list[tuple[PortofolioItem, str]]) -> dict[str, dict]:
     return {
         ticker: {
             "stock_id": item.stock_id,
@@ -3315,6 +3415,7 @@ def _rebalance_cost_basis(
     replay_cache: dict | None = None,
     known_portfolios: dict | None = None,
     allow_legacy_reference: bool = False,
+    known_items: dict[UUID, list[tuple[PortofolioItem, str]]] | None = None,
 ) -> dict[str, float | None]:
     """Replay recorded lot deltas to recover the held positions' average cost.
 
@@ -3328,8 +3429,13 @@ def _rebalance_cost_basis(
     is_backtest = portfolio.status_portofolio in (
         STATUS_ACTIVE_BACKTEST, STATUS_REPLACED_BACKTEST
     )
+    def read_positions(portfolio_id):
+        if known_items is not None and portfolio_id in known_items:
+            return _positions_from_items(known_items[portfolio_id])
+        return _snapshot_positions(db, portfolio_id)
+
     if is_backtest and _uses_nominal_backtest_prices(portfolio):
-        return {code: item["purchase_price"] for code, item in _snapshot_positions(db, portfolio.id).items()}
+        return {code: item["purchase_price"] for code, item in read_positions(portfolio.id).items()}
     positions: dict[str, int] = {}
     basis: dict[str, float | None] = {}
     for node in _portfolio_lineage(db, portfolio, user_uuid, known_portfolios):
@@ -3338,7 +3444,7 @@ def _rebalance_cost_basis(
             cached_positions, cached_basis = replay_cache[cache_key]
             positions, basis = dict(cached_positions), dict(cached_basis)
             continue
-        items = _snapshot_positions(db, node.id)
+        items = read_positions(node.id)
         next_positions = {code: item["lots"] for code, item in items.items()}
         raw_prices = node.execution_prices if isinstance(node.execution_prices, dict) else {}
         prices: dict[str, float | None] = {}
@@ -3538,7 +3644,7 @@ def get_portfolio_performance(
             filters.append(("Date", "<=", pd.Timestamp(valuation_end)))
         try:
             if nominal_backtest:
-                archive = _backtest_archive()
+                archive = _backtest_archive(tickers=tickers)
                 window = archive.bars(tickers=tickers, start=price_query_start, end=valuation_end)
             else:
                 window = pd.read_parquet(price_file, filters=filters)
@@ -3635,6 +3741,17 @@ def get_portfolio_performance(
         ticker for ticker in stock_id_to_ticker.values() if ticker not in df_price.columns
     )
     valid_tickers = set(df_price.columns)
+    # Align once before the daily replay. Repeated label-based DataFrame
+    # lookups dominate the cost for long backtests.
+    marks_by_ticker = {ticker: column.to_numpy() for ticker, column in df_price.items()}
+    observed_by_ticker = {
+        ticker: column.to_numpy()
+        for ticker, column in actual_prices.reindex(df_price.index).notna().items()
+    }
+    estimated_by_ticker = {
+        ticker: column.to_numpy()
+        for ticker, column in estimated_prices.reindex(df_price.index, fill_value=False).items()
+    } if estimated_prices is not None else {}
 
     active_snapshot_index = 0
     positions: dict[str, int] = {}
@@ -3737,7 +3854,7 @@ def get_portfolio_performance(
     rights_issue_events = []
     last_valuation_day = df_price.index.max().date()
     previous_day = actual_start
-    for timestamp in df_price.index:
+    for day_index, timestamp in enumerate(df_price.index):
         day = timestamp.date()
         if nominal_backtest:
             for ticker, lots in positions.items():
@@ -3989,15 +4106,17 @@ def get_portfolio_performance(
                 holdings_known = False
                 unrealized_pnl = None
                 continue
-            if ticker not in valid_tickers or pd.isna(df_price.at[timestamp, ticker]):
+            marks = marks_by_ticker.get(ticker)
+            mark = marks[day_index] if marks is not None else None
+            if pd.isna(mark):
                 valuation_gaps.add(ticker)
                 holdings_known = False
                 unrealized_pnl = None
                 continue
-            if (day in formation_marks or ticker not in actual_prices.columns or
-                    pd.isna(actual_prices.at[timestamp, ticker])):
+            observed = observed_by_ticker.get(ticker)
+            if day in formation_marks or observed is None or not observed[day_index]:
                 stale_tickers.append(ticker)
-            market_value = lots * 100 * _money(df_price.at[timestamp, ticker])
+            market_value = lots * 100 * _money(mark)
             holdings_value += market_value
             basis = cost_basis.get(ticker)
             if basis is None or unrealized_pnl is None:
@@ -4030,9 +4149,10 @@ def get_portfolio_performance(
             "total_contributions": total_contributions,
             "realized_pnl_cumulative": realized_pnl, "unrealized_pnl": unrealized_pnl,
             "stale_price_tickers": sorted(set(stale_tickers)),
-            "estimated_price_tickers": ([ticker for ticker in sorted(positions.keys() | pending_bonus.keys())
-                                         if ticker in estimated_prices and estimated_prices.at[timestamp, ticker]]
-                                        if estimated_prices is not None else []),
+            "estimated_price_tickers": [
+                ticker for ticker in sorted(positions.keys() | pending_bonus.keys())
+                if ticker in estimated_by_ticker and estimated_by_ticker[ticker][day_index]
+            ] if estimated_by_ticker else [],
             "bonus_share_receivable": bonus_value,
             "unreconciled_split_tickers": sorted(split_affected),
         })

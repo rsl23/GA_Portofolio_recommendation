@@ -61,6 +61,13 @@ def uses_adaptive_conservative(config):
             and config.fitness_policy == "legacy_cvar_v1")
 
 
+def adaptive_volatility_weight(config):
+    if not uses_adaptive_conservative(config):
+        return 0.0
+    override = config.adaptive_volatility_penalty_override
+    return ADAPTIVE_VOLATILITY_PENALTY if override is None else override
+
+
 def configure_conservative_rebalance(config, market_status):
     """Freeze the signal-date fitness choice for optimization and execution."""
     if (not config.is_rebalance or config.profile is not RiskProfile.CONSERVATIVE
@@ -89,6 +96,8 @@ def _prepare(config):
         features.prepare(config.data)
     limits = (ADAPTIVE_CONSERVATIVE_LIMITS if uses_adaptive_conservative(config)
               else LIMITS[config.profile.value])
+    if config.upside_coefficient_override is not None:
+        limits = replace(limits, upside_coefficient=config.upside_coefficient_override)
     if config.max_stocks * limits.max_stock_weight < 1 - 1e-9:
         raise ProfileConstraintError("max_stocks is too small for the stock-weight cap.")
     if int(features.core_mask.sum()) * limits.max_stock_weight < limits.min_core_weight - 1e-9:
@@ -285,8 +294,7 @@ class ExperimentalChromosome(Chromosome):
         signal = float(np.clip(self.roi_annual / result["benchmark_volatility"], -2, 2))
         self.upside_signal = signal
         self.fitness = float(base + result["limits"]["upside_coefficient"] * signal)
-        if uses_adaptive_conservative(self.config):
-            self.fitness -= ADAPTIVE_VOLATILITY_PENALTY * result["volatility_ratio"]
+        self.fitness -= adaptive_volatility_weight(self.config) * result["volatility_ratio"]
         return self.fitness
 
 

@@ -14,6 +14,7 @@ from src.backend.models.schemas.portfolio_schema import (
     PortfolioGenerateRequest,
     PortfolioResponse,
     PortfolioHistoryItem,
+    PortfolioListSnapshot,
     RebalanceSeriesGenerateRequest,
     RebalanceSeriesResponse,
     UpdateHargaBeliRequest,
@@ -31,6 +32,8 @@ from src.backend.controller.portfolio_controller import (
     generate_rebalance_series,
     get_active_portfolio,
     get_all_my_portfolios,
+    get_my_portfolio_series,
+    get_my_portfolio_summaries,
     delete_portfolio_lineage,
     set_portfolio_list_activity,
     update_portfolio_identity,
@@ -484,11 +487,24 @@ def api_my_portfolio_history(
     )
 
 
+@router.get("/my-portfolio/summaries", response_model=ApiResponse[list[PortfolioListSnapshot]])
+def api_my_portfolio_summaries(
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+    backtest: bool = False,
+):
+    try:
+        return ApiResponse(data=get_my_portfolio_summaries(db, current_user["sub"], backtest))
+    except UserNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("/my-portfolio/all", response_model=ApiResponse[list[PortfolioResponse]])
 def api_my_portfolio_all(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user),
     backtest: bool = False,
+    series_id: UUID | None = None,
 ):
     """
     Ambil SEMUA portofolio milik user (identitas dari JWT) sesuai MODE yang
@@ -510,6 +526,8 @@ def api_my_portfolio_all(
 
     Query param:
       - backtest (bool, default false): false = portofolio live, true = portofolio backtest.
+      - series_id (UUID, opsional): ambil satu rangkaian berdasarkan snapshot
+        milik pengguna. Mode mengikuti snapshot yang ditemukan.
 
     404 hanya jika user pada token tidak valid / tidak ada di database.
     User yang belum punya portofolio pada mode tsb -> data berisi list kosong [].
@@ -517,12 +535,14 @@ def api_my_portfolio_all(
     Endpoint: GET /api/v1/portfolios/my-portfolio/all?backtest=false
     """
     try:
+        if series_id is not None:
+            return ApiResponse(data=get_my_portfolio_series(db, current_user["sub"], series_id))
         hasil = get_all_my_portfolios(
             db,
             user_id=current_user["sub"],
             backtest=backtest,
         )
-    except UserNotFoundError as e:
+    except (UserNotFoundError, PortfolioNotFoundError) as e:
         raise HTTPException(status_code=404, detail=str(e))
     return ApiResponse(
         status="success",

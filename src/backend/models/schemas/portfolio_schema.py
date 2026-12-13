@@ -181,6 +181,28 @@ class PortfolioResponse(BaseModel):
         from_attributes = True # Mengizinkan Pydantic membaca dari SQLAlchemy Model
 
 
+class PortfolioListAllocation(BaseModel):
+    ticker: str
+    lots: int
+    weight: float
+
+
+class PortfolioListSnapshot(BaseModel):
+    id: str
+    parent_portofolio_id: str | None
+    execution_date: date | None
+    date_ref: datetime | None
+    created_at: datetime | None
+    status_portofolio: str
+    is_list_active: bool | None
+    name_portofolio: str | None
+    description: str | None
+    risk_profile: str
+    budget: float
+    rebalance_diagnostics: dict[str, bool]
+    allocations: list[PortfolioListAllocation] = Field(default_factory=list)
+
+
 # ----------------------------------------------------------------------
 # Rebalance series (banyak rebalance berantai pada rentang tanggal)
 # ----------------------------------------------------------------------

@@ -436,13 +436,30 @@ def _load_action_evidence(split_file):
     return actions
 
 
+def _read_archive(path, split_file, tickers=None):
+    actions = _load_action_evidence(split_file) if split_file else CORROBORATED_ACTIONS
+    filters = None
+    if tickers is not None:
+        # Keep the entire price history for each selected ticker. Later
+        # corporate actions can explain the units used in earlier quotes.
+        filters = [("Ticker", "in", [*tickers, *(f"{code}.JK" for code in tickers)])]
+    source = pd.read_parquet(path, columns=SOURCE_COLUMNS, filters=filters)
+    if tickers is not None and source.empty:
+        raise HistoricalPriceError("Belum ada data harga untuk saham portofolio ini.")
+    return HistoricalPrices(source, corroborated_actions=actions, verified_quotes=VERIFIED_QUOTES)
+
+
 @lru_cache(maxsize=1)
 def _load(path, size, modified_ns, split_file, split_size, split_modified_ns):
-    actions = _load_action_evidence(split_file) if split_file else CORROBORATED_ACTIONS
-    return HistoricalPrices(pd.read_parquet(path), corroborated_actions=actions, verified_quotes=VERIFIED_QUOTES)
+    return _read_archive(path, split_file)
 
 
-def historical_prices(path=None):
+@lru_cache(maxsize=2)
+def _load_tickers(path, size, modified_ns, split_file, split_size, split_modified_ns, tickers):
+    return _read_archive(path, split_file, tickers)
+
+
+def historical_prices(path=None, *, tickers=None):
     path = Path(path or PRICE_FILE).resolve()
     stat = path.stat()
     split_file = path.with_name(SPLIT_FILE.name)
@@ -451,8 +468,13 @@ def historical_prices(path=None):
     except FileNotFoundError:
         if path == PRICE_FILE.resolve():
             raise HistoricalPriceError(f"Arsip stock split historis tidak ditemukan: {split_file}") from None
-        return _load(path, stat.st_size, stat.st_mtime_ns, None, None, None)
-    return _load(path, stat.st_size, stat.st_mtime_ns, split_file, split_stat.st_size, split_stat.st_mtime_ns)
+        split_identity = (None, None, None)
+    else:
+        split_identity = (split_file, split_stat.st_size, split_stat.st_mtime_ns)
+    identity = (path, stat.st_size, stat.st_mtime_ns, *split_identity)
+    if tickers is None:
+        return _load(*identity)
+    return _load_tickers(*identity, tuple(sorted(set(tickers))))
 
 
 def credit_bonus_lots(positions, basis, ticker, lots):

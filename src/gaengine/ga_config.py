@@ -150,6 +150,11 @@ class GAConfig:
     buy_fee_rate: float = 0.0
     sell_fee_rate: float = 0.0
 
+    # Optional research weights for terms that previously used fixed coefficients.
+    sharpe_weight: float = 1.0
+    upside_coefficient_override: Optional[float] = None
+    adaptive_volatility_penalty_override: Optional[float] = None
+
     def __post_init__(self) -> None:
         for name, allowed in {
             'operator_policy': ('sparse_v1',),
@@ -166,9 +171,13 @@ class GAConfig:
         for name in ('momentum_bonus', 'rebalance_utility_weight', 'cash_return_weight',
                      'stress_missing_penalty', 'min_utility_gain', 'lambda_cvar',
                      'lambda_concentration', 'lambda_uncertainty',
-                     'buy_fee_rate', 'sell_fee_rate'):
+                     'buy_fee_rate', 'sell_fee_rate', 'sharpe_weight'):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
+                raise ValueError(f'{name} harus finite dan non-negatif.')
+        for name in ('upside_coefficient_override', 'adaptive_volatility_penalty_override'):
+            value = getattr(self, name)
+            if value is not None and (not math.isfinite(value) or value < 0):
                 raise ValueError(f'{name} harus finite dan non-negatif.')
         if (not math.isfinite(self.dividend_yield_cap) or self.dividend_yield_cap <= 0 or
             self.dividend_bonus_override is not None and

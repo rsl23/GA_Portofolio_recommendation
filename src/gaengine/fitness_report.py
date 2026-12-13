@@ -22,9 +22,12 @@ def fitness_report(solution, config):
             and config.fitness_mode != "baseline",
         mdd_residual_weight=number(config.mdd_residual_weight),
         coefficients={name: number(value) for name, value in {
+            "sharpe": config.sharpe_weight,
             "risk": config.lambda_mdd, "correlation": config.correlation_penalty,
             "fundamental": config.fundamental_bonus, "momentum": config.momentum_bonus,
             "dividend": config.dividend_bonus_weight, "turnover": config.turnover_penalty_beta,
+            "mdd_residual_weight": config.mdd_residual_weight,
+            "stress_missing": config.stress_missing_penalty,
             "rebalance_utility": config.rebalance_utility_weight,
             "return_nav": config.cash_return_weight if config.allow_cash and config.fitness_mode != "baseline" else 0,
         }.items()},
@@ -33,8 +36,9 @@ def fitness_report(solution, config):
     if config.fitness_mode != "decision_aware" and not (
         config.rebalance_model == "guarded_v1" and config.fitness_policy == "legacy"
     ):
-        terms = {"sharpe": report["score_sharpe"]}
+        terms = {}
         for key, raw, coefficient in (
+            ("sharpe", report["score_sharpe"], config.sharpe_weight),
             ("risk", report["risk_component"], -config.lambda_mdd),
             ("correlation", metric("avg_correlation"), -config.correlation_penalty),
             ("fundamental", metric("skor_fundamental"), config.fundamental_bonus),
@@ -57,14 +61,14 @@ def fitness_report(solution, config):
 
     profile = getattr(solution, "profile_metrics", None)
     if profile and hasattr(solution, "upside_signal"):
-        from .composition_v2_experiment import ADAPTIVE_VOLATILITY_PENALTY, uses_adaptive_conservative
+        from .composition_v2_experiment import adaptive_volatility_weight
 
         report["upside_signal"] = metric("upside_signal")
         report["volatility_ratio"] = number(profile["volatility_ratio"])
         report["stock_volatility"] = number(profile["volatility"])
         report["benchmark_volatility"] = number(profile["benchmark_volatility"])
         upside_weight = profile["limits"]["upside_coefficient"]
-        volatility_weight = ADAPTIVE_VOLATILITY_PENALTY if uses_adaptive_conservative(config) else 0.0
+        volatility_weight = adaptive_volatility_weight(config)
         report["coefficients"].update(upside=number(upside_weight), volatility=volatility_weight)
         if "contributions" in report:
             report["contributions"].update(
