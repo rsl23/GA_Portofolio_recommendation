@@ -15,6 +15,10 @@ class ProfileConstraintError(ValueError):
     """Missing evidence or no compliant solution found; never relax silently."""
 
 
+class InitialPortfolioUnavailable(ProfileConstraintError):
+    """A new portfolio could not be formed under the applicable profile."""
+
+
 @dataclass(frozen=True)
 class ProfilePolicy:
     min_core_weight: float

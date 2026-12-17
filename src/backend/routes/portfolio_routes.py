@@ -8,6 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from src.backend.models.database import get_db
 from src.backend.core.deps import get_current_user
+from src.gaengine.profile_policy import InitialPortfolioUnavailable
 from src.backend.services.analysis_queue import analysis_slot
 from src.backend.models.schemas.portfolio_schema import (
     ApiResponse,
@@ -284,6 +285,9 @@ def _generate_portfolio_response(request, body, db, current_user):
     except StockNotFoundError as e:
         db.rollback()
         raise HTTPException(status_code=422, detail=str(e))
+    except InitialPortfolioUnavailable as e:
+        db.rollback()
+        return ApiResponse(status="no_recommendation", message=str(e))
     except ValueError as e:
         # Kondisi request tidak valid (mis. rebalance tanpa portofolio aktif
         # pada mode tsb, atau date_ref backtest rebalance lebih awal dari

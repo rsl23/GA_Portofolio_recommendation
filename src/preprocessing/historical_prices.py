@@ -19,6 +19,7 @@ from src.preprocessing.historical_market_evidence import (
 
 PRICE_FILE = Path(__file__).resolve().parents[2] / "data" / "Master_OHLCV_15Tahun.parquet"
 SPLIT_FILE = PRICE_FILE.with_name("stock_splits_2016_2026_08.parquet")
+LEGACY_SPLIT_FILENAME = "stock_splits_2012_2015.parquet"
 FIRST_100_SHARE_SESSION = date(2014, 1, 6)
 BACKTEST_PRICE_BASIS = "historical_nominal_v3"
 BACKTEST_RIGHTS_POLICY = "expire_unexercised"
@@ -436,8 +437,37 @@ def _load_action_evidence(split_file):
     return actions
 
 
-def _read_archive(path, split_file, tickers=None):
+def _merge_legacy_actions(actions, legacy_file):
+    merged = {ticker: by_day.copy() for ticker, by_day in actions.items()}
+    rows = pd.read_parquet(legacy_file, dtype_backend="pyarrow", columns=[
+        "ticker", "kind", "regular_start_date", "ex_date", "old_shares", "new_shares",
+    ])
+    seen = set()
+    for ticker, kind, day, ex_date, old, new in rows.itertuples(index=False, name=None):
+        if kind == "split":
+            if (not isinstance(ticker, str) or not ticker or pd.isna(day) or
+                    type(old) is not int or type(new) is not int or
+                    old <= 0 or new <= 0 or old == new or (ticker, day) in seen):
+                raise HistoricalPriceError(f"Referensi stock split lama tidak valid untuk {ticker} pada {day}.")
+            seen.add((ticker, day))
+            evidence = ActionEvidence("split", Fraction(new, old))
+            by_day = merged.setdefault(ticker, {})
+            if day in by_day and by_day[day] != evidence:
+                raise HistoricalPriceError(f"Bukti stock split bertentangan untuk {ticker} pada {day}.")
+            by_day[day] = evidence
+        elif pd.notna(ex_date):
+            # A known distribution with no verified price basis must remain unresolved.
+            by_day = merged.setdefault(ticker, {})
+            if ex_date in by_day:
+                raise HistoricalPriceError(f"Bukti aksi korporasi bertentangan untuk {ticker} pada {ex_date}.")
+            by_day[ex_date] = ActionEvidence("unknown")
+    return merged
+
+
+def _read_archive(path, split_file, tickers=None, *, legacy_file=None):
     actions = _load_action_evidence(split_file) if split_file else CORROBORATED_ACTIONS
+    if legacy_file is not None:
+        actions = _merge_legacy_actions(actions, legacy_file)
     filters = None
     if tickers is not None:
         # Keep the entire price history for each selected ticker. Later
@@ -450,13 +480,14 @@ def _read_archive(path, split_file, tickers=None):
 
 
 @lru_cache(maxsize=1)
-def _load(path, size, modified_ns, split_file, split_size, split_modified_ns):
-    return _read_archive(path, split_file)
+def _load(path, size, modified_ns, split_file, split_size, split_modified_ns, legacy_file, legacy_mtime):
+    return _read_archive(path, split_file, legacy_file=legacy_file)
 
 
 @lru_cache(maxsize=2)
-def _load_tickers(path, size, modified_ns, split_file, split_size, split_modified_ns, tickers):
-    return _read_archive(path, split_file, tickers)
+def _load_tickers(path, size, modified_ns, split_file, split_size, split_modified_ns,
+                  legacy_file, legacy_mtime, tickers):
+    return _read_archive(path, split_file, tickers, legacy_file=legacy_file)
 
 
 def historical_prices(path=None, *, tickers=None):
@@ -471,7 +502,12 @@ def historical_prices(path=None, *, tickers=None):
         split_identity = (None, None, None)
     else:
         split_identity = (split_file, split_stat.st_size, split_stat.st_mtime_ns)
-    identity = (path, stat.st_size, stat.st_mtime_ns, *split_identity)
+    legacy_file = path.with_name(LEGACY_SPLIT_FILENAME)
+    try:
+        legacy_identity = (legacy_file, legacy_file.stat().st_mtime_ns)
+    except FileNotFoundError:
+        legacy_identity = (None, None)
+    identity = (path, stat.st_size, stat.st_mtime_ns, *split_identity, *legacy_identity)
     if tickers is None:
         return _load(*identity)
     return _load_tickers(*identity, tuple(sorted(set(tickers))))

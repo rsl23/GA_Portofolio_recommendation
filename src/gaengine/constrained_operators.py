@@ -10,7 +10,11 @@ import numpy as np
 
 
 class PortfolioFeasibilityError(ValueError):
-    """The budget cannot buy the required minimum number of distinct stocks."""
+    """The sparse portfolio inputs or required diversification are infeasible."""
+
+
+class InsufficientPortfolioBudget(PortfolioFeasibilityError):
+    """The budget cannot buy one lot of each required holding."""
 
 
 def investment_limit(chromosome):
@@ -30,7 +34,7 @@ def check_affordability(config):
     limit = config.budget * (config.max_exposure
                             if config.allow_cash and config.fitness_mode != 'baseline' else 1.)
     if np.sort(prices)[:config.min_stocks].sum() > limit:
-        raise PortfolioFeasibilityError(
+        raise InsufficientPortfolioBudget(
             'Modal/exposure tidak cukup membeli satu lot pada minimum jumlah saham; '
             'batas modal dan jumlah saham tidak dilonggarkan.')
 

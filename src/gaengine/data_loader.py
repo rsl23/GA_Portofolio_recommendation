@@ -15,7 +15,7 @@ apple-to-apple.
                       + Master_OHLCV_15Tahun.parquet
                       + fundamental_quarterly.parquet
                       + dividend_events_20_tahun.xlsx
-                      + BI-7Day-RR.xlsx  (baris terakhir <= date_ref)
+                      + BI-Rate-legacy.parquet / BI-7Day-RR.xlsx (baris terakhir <= date_ref)
 
 Penggunaan:
     build_market_data()                                     # live
@@ -66,6 +66,8 @@ DATA_DIR = ROOT / "data"
 FUND_FILE        = DATA_DIR / "fundamental_quarterly.parquet"
 DIVIDEND_FILE    = DATA_DIR / "dividend_events_20_tahun.xlsx"
 RISKFREE_FILE    = DATA_DIR / "BI-7Day-RR.xlsx"
+LEGACY_BI_RATE_FILE = DATA_DIR / "BI-Rate-legacy.parquet"
+FIRST_BI7DRR_POLICY_DATE = date(2016, 8, 19)
 BI_RATE_PAGE_URL = "https://www.bi.go.id/id/statistik/indikator/bi-rate.aspx"
 BIS_CBPOL_URL = "https://data.bis.org/static/bulk/WS_CBPOL_csv_flat.zip"
 
@@ -385,10 +387,26 @@ def _parse_tanggal_id(text) -> Optional[date]:
 
 def _load_bi_rate_history(date_ref: date) -> Optional[float]:
     """
-    BACKTEST: BI-7Day-RR pada/atau sebelum `date_ref` sebagai fraksi desimal.
+    BACKTEST: suku bunga kebijakan yang berlaku pada `date_ref`, sebagai fraksi tahunan.
     Mengembalikan None bila file tidak ada / tidak ada baris yang cocok.
     """
     logger.info("_load_bi_rate_history: date_ref=%s (ambil baris TERAKHIR <= date_ref)", date_ref)
+    if date_ref < FIRST_BI7DRR_POLICY_DATE:
+        try:
+            rates = pd.read_parquet(LEGACY_BI_RATE_FILE,
+                                    columns=["effective_date", "annual_percent", "coverage_through"],
+                                    filters=[("effective_date", "<=", date_ref),
+                                             ("coverage_through", ">=", date_ref)])
+            if rates.empty:
+                return None
+            latest = rates.sort_values("effective_date").iloc[-1]
+            annual_percent = float(latest["annual_percent"])
+            logger.info("_load_bi_rate_history: BI Rate lama | tanggal=%s | rate=%.2f%%",
+                        latest["effective_date"], annual_percent)
+            return annual_percent / 100.0
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("_load_bi_rate_history: Gagal membaca %s (%s)", LEGACY_BI_RATE_FILE.name, exc)
+            return None
     try:
         df = pd.read_excel(RISKFREE_FILE, header=None)
     except Exception as e:
@@ -408,7 +426,8 @@ def _load_bi_rate_history(date_ref: date) -> Optional[float]:
             .dropna()
             .sort_values("tanggal")
         )
-        data = data[data["tanggal"] <= date_ref]
+        # The workbook also contains quotes from before BI7DRR became the policy rate.
+        data = data[data["tanggal"].between(FIRST_BI7DRR_POLICY_DATE, date_ref)]
         if data.empty:
             logger.warning("_load_bi_rate_history: tidak ada baris BI rate <= %s -> None", date_ref)
             return None
@@ -542,7 +561,7 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
       - OHLCV harian        : Master_OHLCV_15Tahun.parquet (window <= date_ref)
       - PER & PBV           : fundamental_quarterly.parquet (periode fiskal date_ref)
       - Dividend yield      : dividend_events_20_tahun.xlsx (ex-date <= date_ref)
-      - Risk-free rate      : BI-7Day-RR.xlsx (baris terakhir <= date_ref)
+      - Risk-free rate      : arsip BI Rate / BI7DRR sesuai tanggal sinyal
 
     Kandidat dan seluruh data penilaian dibatasi sampai tanggal keputusan.
     Volume/harga pada sesi eksekusi diperiksa controller setelah keputusan GA,
@@ -668,7 +687,7 @@ def _provide_backtest_data(date_ref: date, lookback_days: int):
     report_progress("market", "Membaca suku bunga Bank Indonesia",
                     "Menggunakan BI Rate historis sebagai acuan perbandingan dalam analisis.")
     risk_free = _load_bi_rate_history(date_ref)
-    logger.info("[BACKTEST] risk_free yang akan dipakai (dari BI-7Day-RR <= %s): %s",
+    logger.info("[BACKTEST] risk_free yang akan dipakai (dari suku bunga kebijakan BI <= %s): %s",
                 date_ref, _fmt_rf(risk_free))
 
     # 5. Rakit metrics_map: [PER, PBV, ROE, DER, DivYld]

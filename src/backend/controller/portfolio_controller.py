@@ -85,7 +85,16 @@ class BacktestExecutionConstraintError(ValueError):
     """The scheduled order set cannot be executed within the strategy limits."""
 
 
-BACKTEST_ORDER_WAIT_DAYS = 10
+def _backtest_order_deadline(next_rebalance: date | None, simulation_end: date | None) -> date | None:
+    """Exclusive fill cutoff: next decision, or the inclusive simulation end.
+
+    A standalone request without a schedule/end date has no future fill window.
+    Never infer a fixed holding interval that the user did not select.
+    """
+    limits = [day for day in (next_rebalance,
+                             simulation_end + timedelta(days=1) if simulation_end else None)
+              if day is not None]
+    return min(limits) if limits else None
 
 
 class UserNotFoundError(Exception):
@@ -695,6 +704,9 @@ def _apply_pending_backtest_orders(db, portfolio, positions, basis, pending, unt
                 del targets[code]
         metadata = {
             "deferred_fill": True,
+            "deferred_signals": _deferred_untraded_signals(fitted, effective_targets, set(targets)),
+            "deferred_orders_expire_before": until.isoformat(),
+            "deferred_orders_status": "pending" if targets else "completed",
             "backtest_price_basis": BACKTEST_PRICE_BASIS,
             "execution_delta_lots": deltas,
             "execution_transaction_costs": fees,
@@ -753,15 +765,15 @@ def _apply_pending_backtest_orders(db, portfolio, positions, basis, pending, unt
         if not targets:
             break
 
-    if targets:
-        expired = _deferred_untraded_signals(positions, targets, set(targets))
-        for order in expired:
-            order["reason"] = f"Order belum terisi hingga batas simulasi sebelum {until}."
-        portfolio.rebalance_metadata = {
-            **portfolio.rebalance_metadata,
-            "deferred_signals": expired,
-            "deferred_orders_expire_before": until.isoformat(),
-        }
+    expired = _deferred_untraded_signals(positions, targets, set(targets)) if targets else []
+    for order in expired:
+        order["reason"] = f"Order belum terisi hingga batas simulasi sebelum {until}."
+    portfolio.rebalance_metadata = {
+        **(portfolio.rebalance_metadata or {}),
+        "deferred_signals": expired,
+        "deferred_orders_expire_before": until.isoformat(),
+        "deferred_orders_status": "expired" if expired else "completed",
+    }
     return portfolio
 
 
@@ -844,19 +856,11 @@ def generate_new_portfolio(
             raise BacktestExecutionConstraintError(
                 "Backtest mendukung sesi sejak 6 Januari 2014, saat satu lot BEI menjadi 100 lembar."
             )
+        pending_until = _backtest_order_deadline(pending_until, series_end)
         if pending_until is not None and execution_target >= pending_until:
             raise BacktestExecutionConstraintError(
-                f"Sesi eksekusi {execution_target} sudah mencapai jadwal rebalance berikutnya."
+                f"Sesi eksekusi {execution_target} sudah mencapai batas order sebelum {pending_until}."
             )
-        wait_end = date_ref + timedelta(days=BACKTEST_ORDER_WAIT_DAYS)
-        if execution_target > wait_end:
-            raise BacktestExecutionConstraintError(
-                f"Tidak ada sesi eksekusi dalam {BACKTEST_ORDER_WAIT_DAYS} hari setelah {date_ref}."
-            )
-        limit = (min(wait_end, max(series_end, execution_target))
-                 if series_end is not None else wait_end)
-        expires = limit + timedelta(days=1)
-        pending_until = min(expires, pending_until) if pending_until is not None else expires
         decision_day = _backtest_trading_day(execution_target - timedelta(days=1))
         logger.info("Membentuk MarketData BACKTEST per hari bursa %s...", decision_day)
         try:
@@ -2334,14 +2338,19 @@ def get_my_portfolio_summaries(
 ) -> list[PortfolioListSnapshot]:
     """Read the fields needed for cards, series grouping, and historical ticker filters."""
     user_uuid = _parse_user_uuid(user_id, db)
-    rows = _my_portfolio_snapshot_query(
+    query = _my_portfolio_snapshot_query(
         db, user_uuid, backtest,
         Portofolio.id, Portofolio.parent_portofolio_id, Portofolio.execution_date,
         Portofolio.date_ref, Portofolio.created_at, Portofolio.status_portofolio,
         Portofolio.is_list_active, Portofolio.name_portofolio, Portofolio.description,
         Portofolio.risk_profile, Portofolio.budget,
         Portofolio.rebalance_metadata["deferred_fill"].as_boolean().label("deferred_fill"),
-    ).all()
+    )
+    if backtest:
+        query = query.filter(
+            Portofolio.rebalance_metadata["backtest_price_basis"].as_string() == BACKTEST_PRICE_BASIS,
+        )
+    rows = query.all()
     if not rows:
         return []
 

@@ -16,13 +16,13 @@ import numpy as np
 
 from .chromosome import Chromosome
 from .constrained_operators import (
-    check_affordability, repair_sparse, sparse_portfolio_mutation,
+    InsufficientPortfolioBudget, check_affordability, repair_sparse, sparse_portfolio_mutation,
     sparse_set_crossover,
 )
 from .operators import tournament_select
 from .population import create_initial_population, create_rebalance_population
-from .profile_policy import ProfileConstraintError, ProfilePolicy, _project
-from .progress import check_cancelled, report_candidates, report_generation
+from .profile_policy import InitialPortfolioUnavailable, ProfileConstraintError, ProfilePolicy, _project
+from .progress import check_cancelled, report_candidates, report_generation, report_progress
 from .fitness_batch import population_daily_statistics
 from .fitness_context import fitness_inputs_scope
 from .ga_config import RiskProfile
@@ -41,9 +41,14 @@ class Limits:
     def volatility_ceiling(self) -> float:
         return math.inf if self.max_vol_ratio is None else self.max_vol_ratio
 
+    @property
+    def min_holdings(self) -> int:
+        return math.ceil(1 / (self.max_stock_weight + WEIGHT_TOLERANCE))
+
 
 POLICY_VERSION = "composition-v2-risk-caps-v4"
 ADAPTIVE_POLICY_VERSION = "composition-v2-conservative-adaptive-v1"
+WEIGHT_TOLERANCE = 1e-9
 
 LIMITS = {
     "Conservative": Limits(0.0, 1.10, 0.60, 0.20, 0.35, 0.0),
@@ -99,7 +104,7 @@ def _prepare(config):
               else LIMITS[config.profile.value])
     if config.upside_coefficient_override is not None:
         limits = replace(limits, upside_coefficient=config.upside_coefficient_override)
-    if config.max_stocks * limits.max_stock_weight < 1 - 1e-9:
+    if config.max_stocks * limits.max_stock_weight < 1 - WEIGHT_TOLERANCE:
         raise ProfileConstraintError("max_stocks is too small for the stock-weight cap.")
     if int(features.core_mask.sum()) * limits.max_stock_weight < limits.min_core_weight - 1e-9:
         raise ProfileConstraintError("Too few eligible core stocks for this profile.")
@@ -138,7 +143,7 @@ def _profile_measurement(config, features, limits, volatility, core, stock, sect
         "max_stock_weight": max(0.0, stock - limits.max_stock_weight),
         "max_sector_weight": max(0.0, sector - limits.max_sector_weight),
     }
-    if from_cuda and any(abs(distance - 1e-9) <= 1e-12 for distance in distances.values()):
+    if from_cuda and any(abs(distance - WEIGHT_TOLERANCE) <= 1e-12 for distance in distances.values()):
         return None  # Let the scalar implementation resolve borderline violations.
     return {
         "version": "composition_v2_experiment",
@@ -153,7 +158,7 @@ def _profile_measurement(config, features, limits, volatility, core, stock, sect
         "max_stock_weight": stock,
         "max_sector_weight": sector,
         "limits": asdict(limits),
-        "violations": [name for name, distance in distances.items() if distance > 1e-9],
+        "violations": [name for name, distance in distances.items() if distance > WEIGHT_TOLERANCE],
         "violation_distance": sum(distances.values()),
     }
 
@@ -269,16 +274,26 @@ def trim_execution_lots(config, planned_lots, prices_per_lot, *, min_lots=None, 
 
 
 class ExperimentalChromosome(Chromosome):
+    def __init__(self, config, genes=None, *, planned_lots=None):
+        super().__init__(config, genes)
+        self._planned_lots = planned_lots
+
     def clone(self):
-        child = type(self)(self.config)
-        child.genes = list(self.genes)
+        child = type(self)(self.config, list(self.genes), planned_lots=self._planned_lots)
         child.exposure = self.exposure
         child.fitness = self.fitness
         return child
 
+    def to_lots(self):
+        if self._planned_lots is not None:
+            return self._planned_lots.copy()
+        return super().to_lots()
+
     def _prepare_fitness(self, lots_override=None):
         self.profile_constraints_ok = False
         self.profile_metrics = None
+        if lots_override is None and self._planned_lots is not None:
+            lots_override = self.to_lots()
         return super()._prepare_fitness(lots_override)
 
     def evaluate_fitness(self, lots_override=None):
@@ -291,10 +306,10 @@ class ExperimentalChromosome(Chromosome):
             result = metrics(self.config, self.lots)
         self.profile_metrics = result
         eligible = self.config.data.buy_eligible
-        if eligible is not None and self.config.is_rebalance:
+        if eligible is not None:
             forbidden = [code for code, quantity, can_buy in
                          zip(self.config.data.stock_codes, self.lots, eligible)
-                         if not can_buy and quantity > self.config.old_lots.get(code, 0)]
+                         if not can_buy and quantity > (self.config.old_lots or {}).get(code, 0)]
             if forbidden:
                 result["violations"].append("buy_ineligible")
                 result["violation_distance"] += len(forbidden)
@@ -435,6 +450,105 @@ def _experimental_population(config, rng, cuda=None):
     return population
 
 
+def _affordable_initial_stocks(config, features, limits):
+    """Check necessary lot-level conditions before searching a new portfolio."""
+    prices = config.data.prices_per_lot
+    exposure = config.max_exposure if config.allow_cash else 1.
+    # Execution measures exposure against NAV after buy fees.
+    limit = config.budget * exposure / (1 + exposure * config.buy_fee_rate)
+    eligible = np.ones(len(prices), dtype=bool)
+    if config.data.buy_eligible is not None:
+        eligible &= np.asarray(config.data.buy_eligible, dtype=bool)
+    cap = limits.max_stock_weight + WEIGHT_TOLERANCE
+    affordable = eligible & (prices <= limit * cap)
+    min_stocks = max(config.min_stocks, limits.min_holdings)
+    min_core = math.ceil(max(0., limits.min_core_weight - WEIGHT_TOLERANCE) / cap)
+    if affordable.sum() < min_stocks or np.sort(prices[affordable])[:min_stocks].sum() > limit:
+        raise InitialPortfolioUnavailable(
+            f"Dana yang dialokasikan ke saham belum cukup untuk profil {config.profile.value}. "
+            f"Dibutuhkan minimal {min_stocks} saham dengan batas bobot {limits.max_stock_weight:.0%} per saham.")
+    if (affordable & features.core_mask).sum() < min_core:
+        raise InitialPortfolioUnavailable(
+            f"Dana yang dialokasikan ke saham belum cukup untuk profil {config.profile.value}. "
+            f"Dibutuhkan minimal {min_core} saham inti yang terjangkau untuk mencapai "
+            f"porsi saham inti {limits.min_core_weight:.0%}.")
+    return limit, np.flatnonzero(affordable)
+
+
+def _fill_lot_proposal(order, lot_prices, core, sectors, target, config, limits, margin):
+    """Reserve the core allocation first, then fill the remaining sector and lot capacity."""
+    lots = np.zeros(len(lot_prices), dtype=int)
+    sector_values = np.zeros(int(sectors.max()) + 1)
+    stock_cap = target * limits.max_stock_weight * margin
+    sector_cap = target * limits.max_sector_weight * margin
+    core_target = min(1., limits.min_core_weight / margin) * target
+    remaining = target
+    holdings = 0
+    for indices, goal in ((order[core[order]], core_target), (order, target)):
+        for i in indices:
+            if target - remaining >= goal or holdings >= config.max_stocks:
+                break
+            if lots[i]:
+                continue
+            sector = sectors[i]
+            room = min(remaining, stock_cap, sector_cap - sector_values[sector])
+            quantity = math.floor((room + 1e-8) / lot_prices[i])
+            if quantity < 1:
+                continue
+            lots[i] = quantity
+            value = quantity * lot_prices[i]
+            remaining -= value
+            sector_values[sector] += value
+            holdings += 1
+    return lots
+
+
+def _search_initial_lots(config, features, limits, spending_limit, affordable):
+    """Try bounded, repeatable integer-lot proposals and retain the best valid fitness."""
+    report_progress("optimizing", "Memeriksa alternatif jumlah lot",
+                    "Mencoba kombinasi lot yang sesuai dengan modal dan batas profil Anda.")
+    prices = config.data.prices_per_lot
+    lot_prices = prices[affordable]
+    core = features.core_mask[affordable]
+    _, sectors = np.unique(np.asarray(features.sectors)[affordable], return_inverse=True)
+    stock_vols = features.stock_vols[affordable] / features.benchmark_vol
+    count = max(config.min_stocks, limits.min_holdings)
+    cheapest = np.sort(lot_prices)[:count]
+    lower = max(cheapest.sum(), cheapest[-1] / (limits.max_stock_weight + WEIGHT_TOLERANCE))
+    targets = np.linspace(spending_limit, min(lower, spending_limit), 18)
+    rng = np.random.default_rng(0)
+    seen = set()
+    best = None
+    for target in targets:
+        check_cancelled()
+        attainable = np.floor((target * limits.max_stock_weight + 1e-8) / lot_prices) * lot_prices / target
+        for attempt in range(32):
+            # Rotate between low volatility, attainable position size and exploration.
+            risk_weight = .55 if attempt % 3 == 0 else .15
+            size_weight = 4. if attempt % 3 == 1 else 1.
+            priority = rng.random(len(lot_prices)) + risk_weight * stock_vols - size_weight * attainable
+            order = np.argsort(priority)
+            margin = 1. if attempt % 2 else .96
+            proposal = _fill_lot_proposal(order, lot_prices, core, sectors, target, config, limits, margin)
+            if np.count_nonzero(proposal) < count:
+                continue
+            key = tuple(proposal)
+            if key in seen:
+                continue
+            seen.add(key)
+            lots = np.zeros(len(prices), dtype=int)
+            lots[affordable] = proposal
+            cost = float(lots @ prices)
+            if cost > spending_limit or metrics(config, lots)["violations"]:
+                continue
+            candidate = ExperimentalChromosome(config, (lots * prices / cost).tolist(), planned_lots=lots)
+            candidate.evaluate_fitness()
+            if (candidate.budget_ok and candidate.diversification_ok and candidate.profile_constraints_ok
+                    and (best is None or candidate.fitness > best.fitness)):
+                best = candidate
+    return best
+
+
 def run(config):
     """Return (best_chromosome, generation_history) without touching production.
 
@@ -449,7 +563,16 @@ def run(config):
 
 def _run(config):
     features, limits = _prepare(config)
-    check_affordability(config)
+    initial = not config.is_rebalance and not config.old_lots
+    try:
+        check_affordability(config)
+    except InsufficientPortfolioBudget as exc:
+        if not initial:
+            raise
+        raise InitialPortfolioUnavailable(
+            f"Modal belum cukup untuk portofolio {config.profile.value}. "
+            "Biaya untuk membeli satu lot pada tiap saham dalam jumlah minimum sudah melebihi dana yang tersedia.") from exc
+    initial_lot_inputs = _affordable_initial_stocks(config, features, limits) if initial else None
     from .fitness_cuda import initialize_cuda_batch
     cuda = initialize_cuda_batch(config, features, limits, _profile_measurement)
     rng = np.random.default_rng(config.seed)
@@ -503,18 +626,31 @@ def _run(config):
                     break
         _evaluate_population(children, cuda=cuda)
         population = elites + children
+    if best_feasible is None and initial_lot_inputs is not None:
+        best_feasible = _search_initial_lots(config, features, limits, *initial_lot_inputs)
     if best_feasible is None:
-        detail = f" Profil {config.profile.value}: IHSG {features.benchmark_vol:.2%}."
-        if limits.max_vol_ratio is not None:
-            detail += (f" Batas volatilitas portofolio {limits.min_vol_ratio*features.benchmark_vol:.2%}"
-                       f"–{limits.max_vol_ratio*features.benchmark_vol:.2%}.")
+        detail = ""
         if closest is not None:
             near = closest[1]
-            detail += (f" Kandidat terdekat yang dicoba {near['volatility']:.2%} "
-                       f"(rasio {near['volatility_ratio']:.2f}); "
-                       f"pelanggaran: {', '.join(near['violations'])}.")
-        raise ProfileConstraintError("GA belum menemukan portofolio composition_v2 yang memenuhi "
-                                     "semua batas." + detail + " Batas tidak dilonggarkan.")
+            violations = {
+                "max_stock_weight": f"bobot saham terbesar {near['max_stock_weight']:.2%} "
+                                    f"(maksimum {limits.max_stock_weight:.0%})",
+                "max_sector_weight": f"bobot sektor terbesar {near['max_sector_weight']:.2%} "
+                                     f"(maksimum {limits.max_sector_weight:.0%})",
+                "min_core_weight": f"porsi saham inti {near['core_weight']:.2%} "
+                                   f"(minimum {limits.min_core_weight:.0%})",
+                "min_vol_ratio": f"volatilitas {near['volatility']:.2%} "
+                                 f"(minimum {limits.min_vol_ratio * features.benchmark_vol:.2%})",
+                "max_vol_ratio": f"volatilitas {near['volatility']:.2%} "
+                                 f"(maksimum {limits.volatility_ceiling * features.benchmark_vol:.2%})",
+                "buy_ineligible": "saham yang tidak tersedia untuk dibeli",
+            }
+            detail = " Kombinasi yang dicoba masih memiliki kendala berupa " + ", ".join(
+                violations[name] for name in near["violations"]) + "."
+        error = InitialPortfolioUnavailable if initial else ProfileConstraintError
+        raise error(
+            f"Belum ditemukan kombinasi saham yang memenuhi batas profil {config.profile.value} "
+            f"dengan modal ini." + detail)
     best_feasible.evaluate_fitness()
     if not best_feasible.profile_constraints_ok:
         raise ProfileConstraintError("Final lot validation failed for composition_v2.")

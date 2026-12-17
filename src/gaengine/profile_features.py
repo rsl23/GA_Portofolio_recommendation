@@ -27,6 +27,18 @@ def build_profile_features(data, closes, liquidity, data_dir, sectors,
             filters=[('Ticker','==','^JKSE'),('Date','>=',pd.Timestamp(days[0])-pd.Timedelta(days=14)),
                      ('Date','<=',pd.Timestamp(asof))],columns=['Date','Close'])
         marks = context.assign(Date=pd.to_datetime(context.Date)).groupby('Date').Close.last().sort_index()
+        supplement_path = data_dir / 'IHSG-verified-closes.parquet'
+        if supplement_path.is_file():
+            rows = pd.read_parquet(supplement_path, columns=['date', 'close'],
+                filters=[('ticker', '==', '^JKSE'), ('date', '>=', days[0].date()),
+                         ('date', '<=', pd.Timestamp(asof).date())])
+            for day, close in rows.itertuples(index=False, name=None):
+                day = pd.Timestamp(day)
+                if day not in marks.index:
+                    if not np.isfinite(close) or close <= 0:
+                        raise ProfileConstraintError(f'Penutupan IHSG tidak valid pada {day.date()}.')
+                    marks.loc[day] = close
+            marks = marks.sort_index()
     if marks.empty:
         raise ProfileConstraintError('Riwayat IHSG untuk profil kosong.')
     calendar = marks.index.union(days).sort_values()

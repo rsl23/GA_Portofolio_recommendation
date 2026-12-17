@@ -10,7 +10,7 @@ T = TypeVar("T")
 # Envelope respons seragam untuk seluruh endpoint API.
 # Dipakai dengan mengisi T, contoh: ApiResponse[PortfolioResponse]
 class ApiResponse(BaseModel, Generic[T]):
-    status: str = "success"          # "success" atau "error"
+    status: str = "success"          # Termasuk "no_recommendation" untuk hasil analisis tanpa portofolio.
     message: str = ""                # deskripsi singkat hasil operasi
     data: Optional[T] = None         # payload utama (None jika error)
 
