@@ -7,7 +7,7 @@ allocated to stock ``i`` (static index mapping).  Weights are normalised to
 sum to 1.0 and converted to BEI lots (floor) for realistic evaluation.  The
 chromosome computes its own multi-metric fitness:
 
-    Fitness = SharpeWeight*Sharpe - lambda*RiskComponent - MissingEvidencePenalty
+    Fitness = SharpeWeight*SharpeFitnessValue - lambda*RiskComponent - MissingEvidencePenalty
               - gamma*AvgCorr + alpha*Fund
               + DividendBonus + MomentumBonus - TurnoverPenalty + RebalanceUtility
               + TotalNAVReturnReward (when cash allocation is enabled)
@@ -26,7 +26,7 @@ import numpy as np
 
 from .decision_utility import candidate_utility, joint_horizon_returns
 from .hybrid_fitness import hybrid_cvar
-from .fitness_batch import PreparedCandidate, daily_statistics
+from .fitness_batch import PreparedCandidate, daily_statistics, sortino_ratio
 from .rebalancer import fit_buys_to_available_cash
 from .profile_policy import composition_metrics, repair_weights
 from .progress import check_cancelled
@@ -122,6 +122,8 @@ class Chromosome:
         """While below the minimum active count, buy an extra lot of the
         strongest weighted-but-unpurchased stock that still fits the budget."""
         cfg = self.config
+        if np.count_nonzero(lots > 0) >= cfg.min_stocks:
+            return lots, cost
         data = cfg.data
         budget = (cfg.budget * float(np.clip(self.exposure, cfg.min_exposure, cfg.max_exposure))
                   if cfg.allow_cash and cfg.fitness_mode != "baseline" else cfg.budget)
@@ -188,7 +190,9 @@ class Chromosome:
         if (cfg.fitness_mode == "decision_aware" or cfg.fitness_policy == 'legacy_cvar_v1' or cfg.buy_fee_rate > 0 or cfg.sell_fee_rate > 0) and lots_override is None:
             if cfg.old_lots and cfg.old_cash is None:
                 raise ValueError("Decision-aware rebalance memerlukan kas snapshot lama.")
-            desired = {code: int(qty) for code, qty in zip(data.stock_codes, lots) if qty > 0}
+            active_indices = np.flatnonzero(lots > 0)
+            desired = {data.stock_codes[i]: int(lots[i]) for i in active_indices}
+            priorities = {data.stock_codes[i]: w[i] for i in active_indices}
             if prepared is not None:
                 price_map = prepared.execution_prices
             else:
@@ -198,7 +202,7 @@ class Chromosome:
                 fitted, _ = fit_buys_to_available_cash(
                     cfg.old_lots or {}, desired,
                     float(cfg.old_cash if cfg.old_cash is not None else budget),
-                    price_map, dict(zip(data.stock_codes, w)), cfg.min_stocks,
+                    price_map, priorities, cfg.min_stocks,
                     cfg.buy_fee_rate, cfg.sell_fee_rate,
                 )
             except ValueError:
@@ -208,8 +212,9 @@ class Chromosome:
                 self.diversification_ok = False
                 self.fitness = -cfg.death_penalty
                 return None
-            lots = np.asarray([fitted.get(code, 0) for code in data.stock_codes], dtype=int)
-            cost = float((lots * prices).sum())
+            if fitted != desired or np.any(lots < 0):
+                lots = np.asarray([fitted.get(code, 0) for code in data.stock_codes], dtype=int)
+                cost = float((lots * prices).sum())
 
         active = lots > 0
         n_active = int(active.sum())
@@ -353,6 +358,17 @@ class Chromosome:
             # unavailable archive must never silently become zero market risk.
         self.risk_component = risk_component
         self.score_sharpe = score_sharpe
+        self.sharpe_fitness_value = cfg.normalize_sharpe(score_sharpe)
+        self.score_sortino = None
+        self.risk_adjusted_fitness_value = self.sharpe_fitness_value
+        if cfg.fitness_ratio == "sortino":
+            ratio_weights = alloc[indices] / a_sum if lookthrough else aw
+            ratio_daily = (data.returns[indices] * ratio_weights[:, None]).sum(axis=0)
+            annual_target = cfg.risk_free_rate
+            if cfg.allow_cash and not baseline_mode and not lookthrough:
+                annual_target *= invested_fraction
+            self.score_sortino = sortino_ratio(ratio_daily, annual_target)
+            self.risk_adjusted_fitness_value = cfg.normalize_sortino(self.score_sortino)
         self.mdd_risk_score = abs(score_mdd)
         self.momentum_score = momentum_score
 
@@ -426,7 +442,7 @@ class Chromosome:
                 self.fitness = -cfg.death_penalty
         else:
             self.fitness = float(
-                cfg.sharpe_weight * score_sharpe
+                cfg.sharpe_weight * self.risk_adjusted_fitness_value
                 - lam * risk_component
                 - self.market_stress_missing_penalty
                 - gamma * avg_corr

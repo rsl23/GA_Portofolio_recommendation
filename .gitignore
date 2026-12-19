@@ -3,9 +3,12 @@
 # ============================================================
 
 # ---------- Local data (large datasets - not committed) ------
-/data
+/data/*
 *.parquet
 *.xlsx
+!/data/BI-Rate-legacy.parquet
+!/data/stock_splits_2012_2015.parquet
+!/data/IHSG-verified-closes.parquet
 
 # ---------- Python caches / compiled files -------------------
 # __pycache__/ (tanpa path) mencakup SEMUA folder __pycache__
@@ -74,3 +77,5 @@ tuning/
 tests/
 outputs/    
 experiments/
+tmp/
+output/

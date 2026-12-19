@@ -39,11 +39,12 @@ from src.backend.services.portfolio_dividends import (
     DividendDataUnavailableError, dividend_entitlements, load_dividend_history,
 )
 from src.backend.services.portfolio_return_metrics import calculate_return_metrics
+from src.backend.services.portfolio_trade_accounting import execution_details, sum_known
 from src.gaengine.data_loader import build_market_data
 from src.gaengine.engine import GeneticEngine
 from src.gaengine.fitness_report import fitness_report
 from src.gaengine.progress import check_cancelled, report_progress, set_progress_context
-from src.gaengine.ga_config import GAConfig, REBALANCE_FITNESS_PARAMETERS
+from src.gaengine.ga_config import GAConfig, REBALANCE_FITNESS_PARAMETERS, RiskProfile
 from src.gaengine.profile_policy import ProfileConstraintError
 from src.gaengine.rebalancer import (
     compute_nav,
@@ -1140,6 +1141,15 @@ def generate_new_portfolio(
         raise MarketDataUnavailableError("Harga kandidat GA tidak valid untuk eksekusi.")
 
     # 2. Konfigurasi GA mengikuti profil & modal dari payload request
+    fitness_parameters = dict(REBALANCE_FITNESS_PARAMETERS) if getattr(request, 'rebalance', False) else {}
+    if hybrid_fitness:
+        fitness_parameters["sharpe_clip_scale"] = 4.0
+        if composition_v2:
+            # Profile-specific candidates from the long-horizon fitness study.
+            if RiskProfile.from_name(request.risk_profile) is RiskProfile.CONSERVATIVE:
+                fitness_parameters["momentum_bonus"] = 0.15
+            else:
+                fitness_parameters.update(fundamental_bonus=1.0, turnover_penalty_beta=0.2)
     config = GAConfig(
         population_size=200,        # jumlah kromosom
         generations=500,            # jumlah generasi evolusi
@@ -1167,7 +1177,7 @@ def generate_new_portfolio(
         allow_cash=exposure_limit is not None and exposure_limit < 1.0,
         min_exposure=exposure_limit if exposure_limit is not None and exposure_limit < 1.0 else 0.4,
         max_exposure=exposure_limit if exposure_limit is not None and exposure_limit < 1.0 else 1.0,
-        **(REBALANCE_FITNESS_PARAMETERS if getattr(request, 'rebalance', False) else {}),
+        **fitness_parameters,
     )
 
     if config.is_rebalance:
@@ -1194,6 +1204,8 @@ def generate_new_portfolio(
             config = configure_conservative_rebalance(config, regime["status"])
         solution, history = run_profile_v2(config)
         engine = SimpleNamespace(history=history)
+        if history and isinstance(history[0], dict) and history[0].get("profile_operator"):
+            rebalance_diagnostics = {"profile_operator": history[0]["profile_operator"]}
     elif guarded:
         from src.gaengine.guarded_rebalance import GuardedRebalance
         engine = GuardedRebalance(config)
@@ -3517,7 +3529,7 @@ def get_portfolio_performance(
     Dividen bruto diakui sebagai pendapatan/piutang sejak ex-date berdasarkan
     posisi sebelum ex-date. File sumber tidak memiliki tanggal pembayaran;
     piutang tidak menjadi kas transaksi dan tidak direinvestasikan otomatis.
-    Biaya, pajak, penarikan dan corporate action lain belum dimodelkan.
+    Biaya transaksi mengikuti catatan eksekusi. Pajak dan penarikan belum dimodelkan.
     """
     import pandas as pd
 
@@ -3573,6 +3585,7 @@ def get_portfolio_performance(
             "positions": _snapshot_positions(db, node.id),
             "execution_prices": node.execution_prices,
             "transaction_costs": float(getattr(node, "transaction_costs", 0) or 0),
+            "trade_metadata": getattr(node, "rebalance_metadata", None) or {},
             "manual_cost_basis": (getattr(node, 'rebalance_metadata', None) or {}).get('manual_cost_basis', {}),
         }
         for node, execution_date in zip(lineage, execution_dates)
@@ -3776,6 +3789,7 @@ def get_portfolio_performance(
     realized_pnl: Decimal | None = Decimal("0")
     rows: list[dict] = []
     events: list[dict] = []
+    initial_trade_event = None
     reasons: list[str] = []
     price_reasons: list[str] = []
     reported_valuation_gaps: set[str] = set()
@@ -3934,9 +3948,11 @@ def get_portfolio_performance(
         while active_snapshot_index < len(snapshots) and snapshots[active_snapshot_index]["date"] <= day:
             snapshot = snapshots[active_snapshot_index]
             fee = _money(snapshot['transaction_costs'])
+            recorded_fee = fee
             if not fee.is_finite() or fee < 0:
                 mark_problem(f"Biaya snapshot {snapshot['id']} tidak valid.")
                 cash_balance = None
+                recorded_fee = None
                 fee = Decimal('0')
             cumulative_transaction_costs += fee
             contribution = _money(snapshot["capital_contribution"])
@@ -3998,6 +4014,8 @@ def get_portfolio_performance(
                           and bonus_value is not None else None)
             prices = snapshot["execution_prices"]
             event_realized: Decimal | None = Decimal("0")
+            changed_prices: dict[str, Decimal] = {}
+            prior_basis = dict(cost_basis)
             if prices is None:
                 mark_problem(f"Snapshot {snapshot['id']} tidak menyimpan harga eksekusi; P/L historis tidak dapat dibuktikan.", legacy=True)
                 if day != snapshot["date"]:
@@ -4013,7 +4031,6 @@ def get_portfolio_performance(
                     mark_problem(f"Kas snapshot legacy {snapshot['id']} tidak valid.")
                 event_realized = None
             else:
-                changed_prices: dict[str, Decimal] = {}
                 for ticker in delta:
                     raw = prices.get(ticker) if isinstance(prices, dict) else None
                     try:
@@ -4038,13 +4055,15 @@ def get_portfolio_performance(
                         next_cash -= lots_delta * 100 * price
                         if lots_delta < 0:
                             basis = cost_basis.get(ticker)
-                            if basis is None or realized_pnl is None:
+                            if basis is None:
                                 realized_pnl = None
                                 event_realized = None
                             else:
                                 gain = -lots_delta * 100 * (price - basis)
-                                realized_pnl += gain
-                                event_realized += gain
+                                if realized_pnl is not None:
+                                    realized_pnl += gain
+                                if event_realized is not None:
+                                    event_realized += gain
                         else:
                             old_lots = positions.get(ticker, 0)
                             old_basis = cost_basis.get(ticker)
@@ -4093,23 +4112,36 @@ def get_portfolio_performance(
                 after_nav = cash_balance + dividend_income + bonus_value + sum(
                     lots * 100 * _money(df_price.at[timestamp, ticker]) for ticker, lots in positions.items()
                 )
+            trade_details = execution_details(
+                delta, changed_prices, prior_basis if cash_balance is not None and prices is not None else {},
+                recorded_fee, snapshot["trade_metadata"],
+            )
+            if event_realized is None:
+                trade_details["realized_profit"] = trade_details["realized_loss"] = None
+            event = {
+                "portfolio_id": snapshot["id"], "execution_date": day.isoformat(),
+                "deferred_fill": bool(snapshot["trade_metadata"].get("deferred_fill")),
+                "delta_lots": {code: float(qty) for code, qty in sorted(delta.items())},
+                "cash_before": float(cash_before) if cash_before is not None else None,
+                "capital_contribution": float(contribution),
+                "transaction_costs": float(fee),
+                "cash_after": float(cash_balance) if cash_balance is not None else None,
+                "nav_before": float(nav_before) if nav_before is not None else None,
+                "nav_after": float(after_nav) if after_nav is not None else None,
+                "realized_pnl_delta": float(event_realized) if event_realized is not None else None,
+                "dividend_receivable": float(dividend_income) if dividend_income is not None else None,
+                **trade_details,
+            }
             if active_snapshot_index > 0:
-                events.append({
-                    "portfolio_id": snapshot["id"], "execution_date": day.isoformat(),
-                    "delta_lots": {code: float(qty) for code, qty in sorted(delta.items())},
-                    "cash_before": float(cash_before) if cash_before is not None else None,
-                    "capital_contribution": float(contribution),
-                    "transaction_costs": float(fee),
-                    "cash_after": float(cash_balance) if cash_balance is not None else None,
-                    "nav_before": float(nav_before) if nav_before is not None else None,
-                    "nav_after": float(after_nav) if after_nav is not None else None,
-                    "realized_pnl_delta": float(event_realized) if event_realized is not None else None,
-                    "dividend_receivable": float(dividend_income) if dividend_income is not None else None,
-                })
+                events.append(event)
+            else:
+                initial_trade_event = event
             active_snapshot_index += 1
 
         holdings_value = bonus_value if bonus_value is not None else Decimal(0)
         unrealized_pnl: Decimal | None = bonus_value
+        unrealized_profit: Decimal | None = bonus_value
+        unrealized_loss: Decimal | None = Decimal(0) if bonus_value is not None else None
         holdings_known = bonus_value is not None
         stale_tickers = [ticker for ticker in pending_bonus if ticker not in actual_prices.columns
                          or pd.isna(actual_prices.at[timestamp, ticker])]
@@ -4118,6 +4150,7 @@ def get_portfolio_performance(
             if nominal_backtest and ticker in split_affected:
                 holdings_known = False
                 unrealized_pnl = None
+                unrealized_profit = unrealized_loss = None
                 continue
             marks = marks_by_ticker.get(ticker)
             mark = marks[day_index] if marks is not None else None
@@ -4125,6 +4158,7 @@ def get_portfolio_performance(
                 valuation_gaps.add(ticker)
                 holdings_known = False
                 unrealized_pnl = None
+                unrealized_profit = unrealized_loss = None
                 continue
             observed = observed_by_ticker.get(ticker)
             if day in formation_marks or observed is None or not observed[day_index]:
@@ -4134,8 +4168,12 @@ def get_portfolio_performance(
             basis = cost_basis.get(ticker)
             if basis is None or unrealized_pnl is None:
                 unrealized_pnl = None
+                unrealized_profit = unrealized_loss = None
             else:
-                unrealized_pnl += market_value - lots * 100 * basis
+                gain = market_value - lots * 100 * basis
+                unrealized_pnl += gain
+                unrealized_profit += max(gain, 0)
+                unrealized_loss += min(gain, 0)
         for ticker in sorted(valuation_gaps - reported_valuation_gaps):
             missing_price_tickers.append(ticker)
             mark_problem(f"Harga valuasi {ticker} pertama kali tidak tersedia pada {day}.")
@@ -4161,6 +4199,7 @@ def get_portfolio_performance(
             "capital_contribution": day_contributions,
             "total_contributions": total_contributions,
             "realized_pnl_cumulative": realized_pnl, "unrealized_pnl": unrealized_pnl,
+            "unrealized_profit": unrealized_profit, "unrealized_loss": unrealized_loss,
             "stale_price_tickers": sorted(set(stale_tickers)),
             "estimated_price_tickers": [
                 ticker for ticker in sorted(positions.keys() | pending_bonus.keys())
@@ -4249,6 +4288,8 @@ def get_portfolio_performance(
             "total_contributions": float(row["total_contributions"]),
             "realized_pnl_cumulative": float(row["realized_pnl_cumulative"]) if pd.notna(row["realized_pnl_cumulative"]) else None,
             "unrealized_pnl": float(row["unrealized_pnl"]) if pd.notna(row["unrealized_pnl"]) else None,
+            "unrealized_profit": float(row["unrealized_profit"]) if pd.notna(row["unrealized_profit"]) else None,
+            "unrealized_loss": float(row["unrealized_loss"]) if pd.notna(row["unrealized_loss"]) else None,
             "stale_price_tickers": row["stale_price_tickers"],
             "estimated_price_tickers": row["estimated_price_tickers"],
             "unreconciled_split_tickers": row["unreconciled_split_tickers"],
@@ -4261,6 +4302,10 @@ def get_portfolio_performance(
 
     final_state = positions
     final_row = series[-1] if series else None
+    trade_events = [initial_trade_event, *events]
+    trade_totals = {key: sum_known(event[key] for event in trade_events) for key in (
+        "realized_profit", "realized_loss", "buy_fees", "sell_fees", "recorded_transaction_costs",
+    )}
     return_metrics = calculate_return_metrics(
         initial_capital=float(initial_capital),
         final_nav=final_row["portfolio_value"] if final_row else None,
@@ -4288,6 +4333,8 @@ def get_portfolio_performance(
                               "close": float(benchmark_prices[day]) if day in benchmark_prices else None}
                              for day in sorted(market_session_dates or benchmark_observed_dates)],
         "rebalance_events": events,
+        "initial_trade_event": initial_trade_event,
+        **trade_totals,
         "accounting_status": accounting_status,
         "price_accounting_status": price_accounting_status,
         "split_check_status": (("local_archive_partial" if split_affected else "local_archive_reconciled") if nominal_backtest else
@@ -4309,6 +4356,8 @@ def get_portfolio_performance(
         ),
         "realized_pnl": final_row["realized_pnl_cumulative"] if final_row else None,
         "unrealized_pnl": final_row["unrealized_pnl"] if final_row else None,
+        "unrealized_profit": final_row["unrealized_profit"] if final_row else None,
+        "unrealized_loss": final_row["unrealized_loss"] if final_row else None,
         "dividend_income": final_row["dividend_income_cumulative"] if final_row else None,
         "dividend_receivable": final_row["dividend_receivable"] if final_row else None,
         "dividend_events": dividend_events,

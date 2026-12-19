@@ -14,6 +14,7 @@ PROFILE_ALIASES = {"konservatif": "Conservative", "moderat": "Moderate", "agresi
 # None retains the fallback for snapshots without a saved policy.
 NO_PROFILE_CAP = object()
 V3_PROFILE_CAPS = {"Conservative": 1.10, "Moderate": 1.25, "Aggressive": 1.50}
+V4_PROFILE_CAPS = {"Conservative": 1.10, "Moderate": 1.25, "Aggressive": None}
 WINDOW = 63
 MIN_CAPTURE = 20
 
@@ -93,10 +94,13 @@ def snapshot_profile_cap(metadata, profile):
             return NO_PROFILE_CAP
         value = _number(limits.get("max_vol_ratio"))
         return float(value) if math.isfinite(value) and value > 0 else None
-    from src.gaengine.composition_v2_experiment import POLICY_VERSION, LIMITS
+    from src.gaengine.composition_v2_experiment import ADAPTIVE_POLICY_VERSION, POLICY_VERSION, LIMITS
     version = composition.get("policy_version")
-    if version == POLICY_VERSION:
+    if version in (POLICY_VERSION, ADAPTIVE_POLICY_VERSION):
         cap = LIMITS[canonical].max_vol_ratio
+        return NO_PROFILE_CAP if cap is None else cap
+    if version == "composition-v2-risk-caps-v4":
+        cap = V4_PROFILE_CAPS[canonical]
         return NO_PROFILE_CAP if cap is None else cap
     if version == "composition-v2-risk-caps-v3":
         return V3_PROFILE_CAPS[canonical]
