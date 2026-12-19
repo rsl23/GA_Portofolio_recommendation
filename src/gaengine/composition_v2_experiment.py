@@ -9,7 +9,7 @@ All limits and reward coefficients below are uncalibrated research hypotheses.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
@@ -22,10 +22,12 @@ from .constrained_operators import (
 from .operators import tournament_select
 from .population import create_initial_population, create_rebalance_population
 from .profile_policy import InitialPortfolioUnavailable, ProfileConstraintError, ProfilePolicy, _project
+from .profile_operators import ProfilePortfolioOperators
 from .progress import check_cancelled, report_candidates, report_generation, report_progress
 from .fitness_batch import population_daily_statistics
-from .fitness_context import fitness_inputs_scope
+from .fitness_context import current_fitness_inputs, fitness_inputs_scope
 from .ga_config import RiskProfile
+from .rebalancer import fit_buys_to_available_cash
 
 
 @dataclass(frozen=True)
@@ -46,19 +48,23 @@ class Limits:
         return math.ceil(1 / (self.max_stock_weight + WEIGHT_TOLERANCE))
 
 
-POLICY_VERSION = "composition-v2-risk-caps-v4"
-ADAPTIVE_POLICY_VERSION = "composition-v2-conservative-adaptive-v1"
+POLICY_VERSION = "composition-v2-risk-caps-v5"
+ADAPTIVE_POLICY_VERSION = "composition-v2-conservative-adaptive-v2"
 WEIGHT_TOLERANCE = 1e-9
 
 LIMITS = {
-    "Conservative": Limits(0.0, 1.10, 0.60, 0.20, 0.35, 0.0),
-    "Moderate": Limits(0.0, 1.25, 0.30, 0.25, 0.45, 0.10),
+    "Conservative": Limits(0.0, 1.30, 0.60, 0.20, 0.35, 0.0),
+    "Moderate": Limits(0.0, 1.60, 0.30, 0.25, 0.45, 0.10),
     "Aggressive": Limits(0.0, None, 0.00, 0.35, 0.60, 0.25),
 }
-ADAPTIVE_CONSERVATIVE_LIMITS = Limits(0.0, 1.15, 0.40, 0.22, 0.40, 0.10)
+ADAPTIVE_CONSERVATIVE_LIMITS = Limits(0.0, 1.35, 0.40, 0.22, 0.40, 0.10)
 ADAPTIVE_VOLATILITY_PENALTY = 0.30
 ADAPTIVE_DRAWDOWN_SESSIONS = 126
 ADAPTIVE_DRAWDOWN_LIMIT = 0.12
+PROFILE_OPERATOR = "neighborhood_v1"
+# Preserve a small share of the original set recombination to explore new
+# regions of the feasible portfolio space, alongside parent-based moves.
+NEIGHBORHOOD_FRACTION = .95
 
 
 def uses_adaptive_conservative(config):
@@ -100,6 +106,12 @@ def _prepare(config):
         raise ProfileConstraintError("Attach as-of profile_features before running composition_v2.")
     if not hasattr(features, "covariance"):
         features.prepare(config.data)
+    if not hasattr(features, "sector_ids"):
+        # Older archived MarketData instances already have the covariance and
+        # sector groups but do not have the indexed sector representation.
+        features.sector_ids = np.empty(len(features.sectors), dtype=int)
+        for index, group in enumerate(features.groups):
+            features.sector_ids[group] = index
     limits = (ADAPTIVE_CONSERVATIVE_LIMITS if uses_adaptive_conservative(config)
               else LIMITS[config.profile.value])
     if config.upside_coefficient_override is not None:
@@ -124,13 +136,17 @@ def metrics(config, lots, *, prices_per_lot=None):
             or np.any(prices <= 0)):
         raise ProfileConstraintError("Invalid lots or prices for profile evaluation.")
     allocation = lots * prices
-    if allocation.sum() <= 0:
+    total = allocation.sum()
+    if total <= 0:
         raise ProfileConstraintError("A profile requires a nonempty invested basket.")
-    weights = allocation / allocation.sum()
-    volatility = math.sqrt(max(0.0, float(weights @ features.covariance @ weights)))
+    weights = allocation / total
+    active = np.flatnonzero(lots)
+    active_weights = weights[active]
+    covariance = features.covariance[np.ix_(active, active)]
+    volatility = math.sqrt(max(0.0, float(active_weights @ covariance @ active_weights)))
     core = float(weights[features.core_mask].sum())
-    stock = float(weights.max())
-    sector = max(float(weights[group].sum()) for group in features.groups)
+    stock = float(active_weights.max())
+    sector = float(np.bincount(features.sector_ids[active], weights=active_weights).max())
     return _profile_measurement(config, features, limits, volatility, core, stock, sector)
 
 
@@ -157,7 +173,7 @@ def _profile_measurement(config, features, limits, volatility, core, stock, sect
         "core_weight": core,
         "max_stock_weight": stock,
         "max_sector_weight": sector,
-        "limits": asdict(limits),
+        "limits": vars(limits).copy(),
         "violations": [name for name, distance in distances.items() if distance > WEIGHT_TOLERANCE],
         "violation_distance": sum(distances.values()),
     }
@@ -168,6 +184,21 @@ def validate_execution(config, lots, prices_per_lot):
     if result["violations"]:
         raise ProfileConstraintError("Execution violates composition_v2: "
                                      + ", ".join(result["violations"]))
+    return result
+
+
+def _candidate_metrics(config, lots, result=None):
+    """Profile measurement including the trading eligibility of candidate lots."""
+    if result is None:
+        result = metrics(config, lots)
+    eligible = config.data.buy_eligible
+    if eligible is not None:
+        old_lots = config.old_lots or {}
+        forbidden = sum(not eligible[i] and lots[i] > old_lots.get(config.data.stock_codes[i], 0)
+                        for i in np.flatnonzero(lots))
+        if forbidden:
+            result["violations"].append("buy_ineligible")
+            result["violation_distance"] += forbidden
     return result
 
 
@@ -277,6 +308,7 @@ class ExperimentalChromosome(Chromosome):
     def __init__(self, config, genes=None, *, planned_lots=None):
         super().__init__(config, genes)
         self._planned_lots = planned_lots
+        self._prepared_candidate = None
 
     def clone(self):
         child = type(self)(self.config, list(self.genes), planned_lots=self._planned_lots)
@@ -290,6 +322,7 @@ class ExperimentalChromosome(Chromosome):
         return super().to_lots()
 
     def _prepare_fitness(self, lots_override=None):
+        self._prepared_candidate = None
         self.profile_constraints_ok = False
         self.profile_metrics = None
         if lots_override is None and self._planned_lots is not None:
@@ -302,24 +335,24 @@ class ExperimentalChromosome(Chromosome):
     def _apply_profile_score(self, base, result=None):
         if self.lots is None or not self.budget_ok or not self.diversification_ok:
             return base
-        if result is None:
-            result = metrics(self.config, self.lots)
+        # Repair has already measured these exact lots. GPU results, when
+        # supplied, still take the existing accelerated scoring path.
+        if result is None and self.profile_metrics is not None:
+            result = self.profile_metrics
+        else:
+            result = _candidate_metrics(self.config, self.lots, result)
         self.profile_metrics = result
-        eligible = self.config.data.buy_eligible
-        if eligible is not None:
-            forbidden = [code for code, quantity, can_buy in
-                         zip(self.config.data.stock_codes, self.lots, eligible)
-                         if not can_buy and quantity > (self.config.old_lots or {}).get(code, 0)]
-            if forbidden:
-                result["violations"].append("buy_ineligible")
-                result["violation_distance"] += len(forbidden)
         self.profile_constraints_ok = not result["violations"]
         if not self.profile_constraints_ok:
             self.fitness = -self.config.death_penalty * (1 + result["violation_distance"])
             return self.fitness
         # Historical total-NAV return includes idle cash, as in the base score.
         # The cap prevents an anomalous trailing return from dominating Sharpe.
-        signal = float(np.clip(self.roi_annual / result["benchmark_volatility"], -2, 2))
+        upside_ratio = self.roi_annual / result["benchmark_volatility"]
+        if self.config.upside_atan_scale is not None:
+            signal = 2.0 / math.pi * math.atan(upside_ratio / self.config.upside_atan_scale)
+        else:
+            signal = float(np.clip(upside_ratio, -2, 2))
         self.upside_signal = signal
         self.fitness = float(base + result["limits"]["upside_coefficient"] * signal)
         self.fitness -= adaptive_volatility_weight(self.config) * result["volatility_ratio"]
@@ -353,48 +386,85 @@ def _reference_weights(config):
     return result
 
 
-def _guided_genes(config, rng, reference=None):
+def _guided_genes(config, rng, reference=None, *, preferred=None, exposure=None):
     """A bounded profile-aware proposal; discrete scoring remains authoritative.
 
-    Reserve core slots and spread them across sectors, then project the small
-    selected basket toward its risk band. Only a minority of the initial
-    population uses these proposals; ordinary random and old-holding seeds stay.
+    Preserve promising genes where possible, reserve core and sector capacity,
+    then project the selected basket toward the profile's risk band.
     """
     features, limits = _prepare(config)
     eligible = config.data.buy_eligible
     available = np.arange(config.data.n_stocks)
     if eligible is not None:
         available = available[np.asarray(eligible, dtype=bool)]
-    count = min(config.max_stocks, len(available))
-    if count < config.min_stocks or count * limits.max_stock_weight < 1:
+    exposure = (config.max_exposure if exposure is None else exposure) if config.allow_cash else 1.
+    limit = config.budget * exposure
+    available = available[config.data.prices_per_lot[available] <=
+                          limit * (limits.max_stock_weight + WEIGHT_TOLERANCE)]
+    maximum = min(config.max_stocks, len(available))
+    minimum = max(config.min_stocks, limits.min_holdings)
+    if maximum < minimum:
         return None
-    core_slots = math.ceil(limits.min_core_weight / (limits.max_stock_weight - .005))
     core_available = available[features.core_mask[available]]
-    if len(core_available) < core_slots:
+    required_core = math.ceil(max(0., limits.min_core_weight - WEIGHT_TOLERANCE) /
+                              (limits.max_stock_weight + WEIGHT_TOLERANCE))
+    if len(core_available) < required_core:
         return None
+    core_slots = min(len(core_available), maximum,
+                     math.ceil(limits.min_core_weight / (limits.max_stock_weight - .005)))
+    count = maximum if preferred is None else min(maximum, max(
+        minimum + 1, core_slots, np.count_nonzero(np.asarray(preferred)[available] > 0)))
     reference = _reference_weights(config) if reference is None else reference
-    # Covariance-aware seeds support diversification without forcing extra risk.
-    # The other 80% of proposals explore freely under the profile's own fitness.
-    rank = -reference * rng.uniform(.8, 1.2, len(reference))
-    selected, sector_counts = [], {}
+    # Randomized ranking preserves exploration even on the same risk reference.
+    rank = rng.random(len(reference)) + reference / max(reference.max(), 1e-12)
+    raw = None if preferred is None else np.maximum(np.asarray(preferred), 0.)
+    if raw is not None:
+        rank += 2. * raw / max(raw.max(), 1e-12)
+    sector_ids = features.sector_ids
+    ranked_available = available[np.argsort(-rank[available], kind="stable")]
+    ranked_core = ranked_available[features.core_mask[ranked_available]]
+    sector_room = limits.max_sector_weight - np.arange(count + 1) * limits.max_stock_weight
+    sector_gain = np.round(np.minimum(limits.max_stock_weight, np.maximum(0., sector_room)), 9)
+    selected = []
+    selected_mask = np.zeros(config.data.n_stocks, dtype=bool)
+    sector_counts = np.zeros(len(features.groups), dtype=int)
+    capacity = 0.
     for core_only, needed in ((True, core_slots), (False, count - core_slots)):
-        pool = core_available if core_only else available
+        pool = ranked_core if core_only else ranked_available
+        target = limits.min_core_weight if core_only else 1.
         for _ in range(needed):
-            choices = [int(i) for i in pool if int(i) not in selected]
-            if not choices:
+            choices = pool[~selected_mask[pool]]
+            if not len(choices):
                 return None
-            index = min(choices, key=lambda i: rank[i] *
-                        (1 if sector_counts.get(features.sectors[i], 0) < 3 else .1))
+            if capacity < target - 1e-9:
+                gains = sector_gain[sector_counts[sector_ids[choices]]]
+                index = int(choices[np.argmax(gains)])
+            else:
+                index = int(choices[0])
+            sector = sector_ids[index]
+            room = limits.max_sector_weight - int(sector_counts[sector]) * limits.max_stock_weight
+            capacity += min(limits.max_stock_weight, max(0., room))
             selected.append(index)
-            sector = features.sectors[index]
-            sector_counts[sector] = sector_counts.get(sector, 0) + 1
+            selected_mask[index] = True
+            sector_counts[sector] += 1
     indices = np.asarray(selected, dtype=int)
-    sectors = np.asarray(features.sectors)[indices]
-    groups = [np.flatnonzero(sectors == sector) for sector in sorted(set(sectors))]
+    sectors = sector_ids[indices]
+    groups = [np.flatnonzero(sectors == sector) for sector in np.unique(sectors)]
     core = features.core_mask[indices]
     policy = ProfilePolicy(limits.min_core_weight, limits.max_stock_weight,
                            limits.max_sector_weight, limits.volatility_ceiling)
-    weights = _project(rng.uniform(.8, 1.2, count), core, groups, policy)
+    # Where a cap is attainable only at equality, projection needs the exact
+    # limit. Otherwise retain a small margin for whole-lot rounding.
+    core_capacity = sum(min(limits.max_sector_weight, core[g].sum() * limits.max_stock_weight)
+                        for g in groups)
+    if capacity < 1. - WEIGHT_TOLERANCE or core_capacity < limits.min_core_weight - WEIGHT_TOLERANCE:
+        return None
+    margin = .005 if (capacity > 1. + .005 and
+                      (not limits.min_core_weight or core_capacity > limits.min_core_weight + .01)) else 0.
+    weights = rng.uniform(.8, 1.2, count)
+    if raw is not None and raw[indices].sum() > 0:
+        weights = .8 * raw[indices] / raw[indices].sum() + .2 * weights / weights.sum()
+    weights = _project(weights, core, groups, policy, margin=margin)
     covariance = features.covariance[np.ix_(indices, indices)]
     step = .5 / max(float(np.linalg.norm(covariance, ord=np.inf)), 1e-9)
     lower = (limits.min_vol_ratio + (.005 if limits.min_vol_ratio else 0)) * features.benchmark_vol
@@ -405,8 +475,11 @@ def _guided_genes(config, rng, reference=None):
             break
         gradient = covariance @ weights
         direction = -1 if variance > upper ** 2 else 1
-        weights = _project(np.maximum(weights + direction * step * gradient, 1e-8),
-                           core, groups, policy)
+        updated = _project(np.maximum(weights + direction * step * gradient, 1e-8),
+                           core, groups, policy, margin=margin)
+        if np.max(np.abs(updated - weights)) < 1e-7:
+            break
+        weights = updated
     genes = np.zeros(config.data.n_stocks)
     genes[indices] = weights
     return genes.tolist()
@@ -416,7 +489,13 @@ def _evaluate_population(population, *, report_initial=False, cuda=None):
     if not population:
         return
     config = population[0].config
-    candidates = [chromosome._prepare_fitness() for chromosome in population]
+    candidates = []
+    for chromosome in population:
+        candidate = chromosome._prepared_candidate
+        if candidate is None:
+            candidate = chromosome._prepare_fitness()
+        chromosome._prepared_candidate = None
+        candidates.append(candidate)
     accelerated = cuda.evaluate(population, candidates) if cuda is not None else None
     if accelerated is None:
         accelerated = ((stats, None, None) for stats in population_daily_statistics(config, candidates))
@@ -429,6 +508,77 @@ def _evaluate_population(population, *, report_initial=False, cuda=None):
             report_candidates(index + 1, len(population), evaluating=True)
 
 
+def _feasible(chromosome):
+    return (chromosome.lots is not None and chromosome.profile_constraints_ok
+            and chromosome.budget_ok and chromosome.diversification_ok)
+
+
+def _proposal_violation(chromosome):
+    """Check the actual lots after rounding and transaction-cost adjustment."""
+    candidate = chromosome._prepare_fitness()
+    chromosome._prepared_candidate = candidate
+    if candidate is None or not chromosome.budget_ok or not chromosome.diversification_ok:
+        return math.inf
+    result = _candidate_metrics(chromosome.config, chromosome.lots)
+    chromosome.profile_metrics = result
+    chromosome.profile_constraints_ok = not result["violations"]
+    return result["violation_distance"] if result["violations"] else 0.
+
+
+def _repair_profile_candidate(chromosome, rng, reference, initial_lot_inputs=None):
+    """Keep a valid proposal or try bounded, profile-aware repairs before scoring."""
+    config = chromosome.config
+    best = chromosome
+    distance = _proposal_violation(chromosome)
+    if distance == 0.:
+        return chromosome
+    for attempt in range(3):
+        check_cancelled()
+        exposure = config.max_exposure if attempt == 2 and config.allow_cash else chromosome.exposure
+        genes = _guided_genes(config, rng, reference,
+                              preferred=chromosome.genes if attempt < 2 else None,
+                              exposure=exposure)
+        if genes is None:
+            continue
+        proposal = ExperimentalChromosome(config, genes)
+        proposal.exposure = exposure
+        violation = _proposal_violation(proposal)
+        if violation == 0.:
+            return proposal
+        if violation < distance:
+            best, distance = proposal, violation
+
+    if initial_lot_inputs is not None:
+        # With a small budget, projecting continuous weights can still lose
+        # essential holdings when flooring. Try the existing integer-lot allocator.
+        features, limits = _prepare(config)
+        spending_limit, affordable = initial_lot_inputs
+        prices = config.data.prices_per_lot
+        lot_prices = prices[affordable]
+        core = features.core_mask[affordable]
+        _, sectors = np.unique(np.asarray(features.sectors)[affordable], return_inverse=True)
+        preferred = np.asarray(chromosome.genes)[affordable]
+        for attempt in range(4):
+            check_cancelled()
+            target = spending_limit * (1. if attempt < 2 else rng.uniform(.85, 1.))
+            priority = (rng.random(len(affordable)) + preferred / max(preferred.max(), 1e-12)
+                        - .3 * features.stock_vols[affordable] / features.benchmark_vol)
+            quantities = _fill_lot_proposal(np.argsort(-priority), lot_prices, core, sectors,
+                                            target, config, limits, 1. if attempt % 2 else .96)
+            cost = float(quantities @ lot_prices)
+            if cost <= 0 or cost > spending_limit:
+                continue
+            lots = np.zeros(len(prices), dtype=int)
+            lots[affordable] = quantities
+            proposal = ExperimentalChromosome(config, (lots * prices / cost).tolist(), planned_lots=lots)
+            violation = _proposal_violation(proposal)
+            if violation == 0.:
+                return proposal
+            if violation < distance:
+                best, distance = proposal, violation
+    return best
+
+
 def _experimental_population(config, rng, cuda=None):
     factory = (create_rebalance_population if config.is_rebalance and
                config.old_weights is not None else create_initial_population)
@@ -436,6 +586,8 @@ def _experimental_population(config, rng, cuda=None):
     population = []
     guided_start = len(original) - max(1, len(original) // 5)
     reference = _reference_weights(config)
+    initial_lot_inputs = (_affordable_initial_stocks(config, *_prepare(config))
+                          if not config.is_rebalance and not config.old_lots else None)
     report_candidates(0, len(original), evaluating=True)
     for index, candidate in enumerate(original):
         chrom = ExperimentalChromosome(config, candidate.genes)
@@ -445,7 +597,29 @@ def _experimental_population(config, rng, cuda=None):
             if guided is not None:
                 chrom.genes = guided
         repair_sparse(chrom, preserve_valid=True)
-        population.append(chrom)
+        population.append(_repair_profile_candidate(chrom, rng, reference, initial_lot_inputs))
+    feasible = [c for c in population if _feasible(c)]
+    if initial_lot_inputs is not None and not feasible:
+        # Run the more extensive integer search once, so it can seed evolution
+        # even when the continuous initialization could not find a valid basket.
+        seed = _search_initial_lots(config, *_prepare(config), *initial_lot_inputs)
+        if seed is not None:
+            population[0] = seed
+            feasible.append(seed)
+    # Give unsuccessful initial proposals one additional chance from a valid
+    # seed. The same mutation and repair path is used as in later generations.
+    if feasible:
+        for index, candidate in enumerate(population):
+            if _feasible(candidate):
+                continue
+            parent = feasible[int(rng.integers(len(feasible)))]
+            proposal = ExperimentalChromosome(config, parent.genes)
+            proposal.exposure = parent.exposure
+            sparse_portfolio_mutation(proposal, 0, config.generations, rng)
+            proposal = _repair_profile_candidate(proposal, rng, reference, initial_lot_inputs)
+            if _feasible(proposal):
+                population[index] = proposal
+                feasible.append(proposal)
     _evaluate_population(population, report_initial=True, cuda=cuda)
     return population
 
@@ -456,6 +630,8 @@ def _affordable_initial_stocks(config, features, limits):
     exposure = config.max_exposure if config.allow_cash else 1.
     # Execution measures exposure against NAV after buy fees.
     limit = config.budget * exposure / (1 + exposure * config.buy_fee_rate)
+    if config.old_cash is not None:
+        limit = min(limit, config.old_cash / (1 + config.buy_fee_rate))
     eligible = np.ones(len(prices), dtype=bool)
     if config.data.buy_eligible is not None:
         eligible &= np.asarray(config.data.buy_eligible, dtype=bool)
@@ -549,20 +725,82 @@ def _search_initial_lots(config, features, limits, spending_limit, affordable):
     return best
 
 
-def run(config):
-    """Return (best_chromosome, generation_history) without touching production.
+def run(config, *, profile_operator=None):
+    """Return (best_chromosome, generation_history) for the selected profile operator.
 
-    A failed search raises ProfileConstraintError; it is not proof that no
-    feasible portfolio exists. Pass an explicit seed for reproducibility.
+    The default combines constrained weight moves and integer-lot alternatives.
+    ``guided_repair_v1`` retains the previous search for paired experiments.
+    Pass an explicit seed for reproducibility.
     """
     config = replace(config, profile_policy="legacy")
+    profile_operator = PROFILE_OPERATOR if profile_operator is None else profile_operator
+    if profile_operator not in ("guided_repair_v1", "neighborhood_v1", "lot_neighborhood_v1"):
+        raise ValueError(f"Unknown profile operator: {profile_operator}")
     from .runtime_performance import evolution_performance
     with evolution_performance(), fitness_inputs_scope(config):
-        return _run(config)
+        return _run(config, profile_operator)
 
 
-def _run(config):
+def _weight_neighborhood_child(operators, parent, mate, rng, generation, crossover):
+    genes, exposure = operators.propose(parent, mate, rng, generation, crossover=crossover)
+    child = ExperimentalChromosome(parent.config, genes)
+    child.exposure = exposure
+    if _proposal_violation(child) == 0. and not np.array_equal(child.lots, parent.lots):
+        return child
+    return None
+
+
+def _lot_neighborhood_child(operators, parent, mate, rng, generation, crossover):
+    config = parent.config
+    if config.old_lots and config.old_cash is None:
+        return None
+    exposure = parent.exposure if config.allow_cash else 1.
+    spending_limit = config.budget * exposure
+    cash_before = float(config.old_cash if config.old_cash is not None else config.budget)
+    if not config.old_lots and not config.is_rebalance:
+        spending_limit = min(spending_limit / (1 + exposure * config.buy_fee_rate),
+                             cash_before / (1 + config.buy_fee_rate))
+    lots = operators.propose_lots(parent, mate, rng, generation, crossover=crossover,
+                                  spending_limit=spending_limit)
+    if lots is None:
+        return None
+    data = config.data
+    prices = data.prices_per_lot
+    # Validate the exact lot proposal with the same transaction cash fitter as
+    # ordinary chromosomes before allowing it to bypass weight-to-lot flooring.
+    prepared = current_fitness_inputs(config)
+    price_map = (prepared.execution_prices if prepared is not None else
+                 {**{code: price / 100. for code, price in (config.old_prices_per_lot or {}).items()},
+                  **dict(zip(data.stock_codes, prices / 100.))})
+    desired = {data.stock_codes[i]: int(lots[i]) for i in np.flatnonzero(lots)}
+    try:
+        fitted, _ = fit_buys_to_available_cash(
+            config.old_lots or {}, desired, cash_before, price_map,
+            {code: quantity * price_map[code] for code, quantity in desired.items()},
+            config.min_stocks, config.buy_fee_rate, config.sell_fee_rate)
+    except ValueError:
+        return None
+    if fitted != desired:
+        lots = np.asarray([fitted.get(code, 0) for code in data.stock_codes], dtype=int)
+    cost = float(lots @ prices)
+    if cost <= 0. or np.array_equal(lots, parent.lots):
+        return None
+    child = ExperimentalChromosome(config, (lots * prices / cost).tolist(), planned_lots=lots)
+    child.exposure = exposure
+    return child if _proposal_violation(child) == 0. else None
+
+
+def _neighborhood_child(operators, parent, mate, rng, generation, crossover, *, lot_first):
+    first, second = ((_lot_neighborhood_child, _weight_neighborhood_child) if lot_first else
+                     (_weight_neighborhood_child, _lot_neighborhood_child))
+    child = first(operators, parent, mate, rng, generation, crossover)
+    return child if child is not None else second(operators, parent, mate, rng, generation, crossover)
+
+
+def _run(config, profile_operator=PROFILE_OPERATOR):
     features, limits = _prepare(config)
+    operators = (None if profile_operator == "guided_repair_v1" else
+                 ProfilePortfolioOperators(config, features, limits))
     initial = not config.is_rebalance and not config.old_lots
     try:
         check_affordability(config)
@@ -577,11 +815,13 @@ def _run(config):
     cuda = initialize_cuda_batch(config, features, limits, _profile_measurement)
     rng = np.random.default_rng(config.seed)
     population = _experimental_population(config, rng, cuda)
+    reference = _reference_weights(config)
     history = []
     best_feasible = None
     closest = None
     stagnant = 0
     prior_best = None
+    neighborhood_count = lot_count = guided_count = parent_fallback_count = 0
     for generation in range(config.generations):
         population.sort(key=lambda c: c.fitness, reverse=True)
         for candidate in population:
@@ -592,35 +832,67 @@ def _run(config):
             key = (bool(other_violations), measurement["violation_distance"])
             if closest is None or key < closest[0]:
                 closest = (key, measurement)
-        feasible = next((c for c in population if c.profile_constraints_ok and
-                         c.budget_ok and c.diversification_ok), None)
-        if feasible is not None and (best_feasible is None or feasible.fitness > best_feasible.fitness):
-            best_feasible = feasible.clone()
+        feasible = [c for c in population if _feasible(c)]
+        if feasible and (best_feasible is None or feasible[0].fitness > best_feasible.fitness):
+            best_feasible = feasible[0].clone()
             best_feasible.evaluate_fitness()
         leader = population[0]
         report_generation(generation + 1, config.generations, leader.fitness)
         history.append({"generation": generation, "best_fitness": leader.fitness,
-                        "feasible_count": sum(c.profile_constraints_ok and c.budget_ok and
-                                              c.diversification_ok for c in population)})
+                        "population_count": len(population), "feasible_count": len(feasible),
+                        "unique_feasible_lots": len({tuple(c.lots) for c in feasible}),
+                        "profile_operator": profile_operator,
+                        "neighborhood_offspring": neighborhood_count,
+                        "lot_neighborhood_offspring": lot_count,
+                        "guided_offspring": guided_count,
+                        "parent_fallback_count": parent_fallback_count})
         if prior_best is not None and leader.fitness - prior_best < config.improvement_tol:
             stagnant += 1
         else:
             stagnant = 0
         prior_best = max(prior_best, leader.fitness) if prior_best is not None else leader.fitness
-        if stagnant >= config.early_stop_patience:
+        if stagnant >= config.early_stop_patience or generation + 1 == config.generations:
             break
-        elites = population[:min(config.elitism_count, config.population_size - 1)]
+        elite_pool = feasible if operators is not None and feasible else population
+        elites = elite_pool[:min(config.elitism_count, config.population_size - 1)]
         children = []
+        neighborhood_count = lot_count = guided_count = parent_fallback_count = 0
         while len(elites) + len(children) < config.population_size:
             check_cancelled()
-            a = tournament_select(population, config.tournament_size, rng)
-            b = tournament_select(population, config.tournament_size, rng)
-            if rng.random() < config.crossover_rate:
-                offspring = sparse_set_crossover(a, b, rng)
-            else:
-                offspring = (a.clone(), b.clone())
-            for child in offspring:
+            parents = feasible if feasible and (operators is not None or len(feasible) >= 2) else population
+            a = tournament_select(parents, config.tournament_size, rng)
+            b = tournament_select(parents, config.tournament_size, rng)
+            crossover = rng.random() < config.crossover_rate
+            local = (operators is not None and _feasible(a) and _feasible(b)
+                     and rng.random() < NEIGHBORHOOD_FRACTION)
+            offspring = None
+            for index, (parent, mate) in enumerate(((a, b), (b, a))):
+                child = (_neighborhood_child(operators, parent, mate, rng, generation, crossover,
+                                             lot_first=profile_operator == "lot_neighborhood_v1")
+                         if local else None)
+                if child is not None:
+                    children.append(child)
+                    neighborhood_count += 1
+                    lot_count += child._planned_lots is not None
+                    if len(elites) + len(children) == config.population_size:
+                        break
+                    continue
+                if offspring is None:
+                    offspring = (sparse_set_crossover(a, b, rng) if crossover
+                                 else (a.clone(), b.clone()))
+                child = offspring[index]
+                # An exact-lot seed is immutable when scored, but its offspring
+                # must derive new lots from the modified genes.
+                child._planned_lots = None
                 sparse_portfolio_mutation(child, generation, config.generations, rng)
+                child = _repair_profile_candidate(child, rng, reference, initial_lot_inputs)
+                guided_count += 1
+                if not _feasible(child) and feasible:
+                    # Keep a valid parent if bounded repair fails. The next
+                    # generation can still explore mutations of that parent.
+                    alternatives = [parent for parent in (a, b) if _feasible(parent)] or feasible
+                    child = alternatives[int(rng.integers(len(alternatives)))].clone()
+                    parent_fallback_count += 1
                 children.append(child)
                 if len(elites) + len(children) == config.population_size:
                     break
@@ -652,6 +924,6 @@ def _run(config):
             f"Belum ditemukan kombinasi saham yang memenuhi batas profil {config.profile.value} "
             f"dengan modal ini." + detail)
     best_feasible.evaluate_fitness()
-    if not best_feasible.profile_constraints_ok:
+    if not _feasible(best_feasible):
         raise ProfileConstraintError("Final lot validation failed for composition_v2.")
     return best_feasible, history

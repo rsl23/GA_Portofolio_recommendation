@@ -43,7 +43,7 @@ from src.gaengine.data_loader import build_market_data
 from src.gaengine.engine import GeneticEngine
 from src.gaengine.fitness_report import fitness_report
 from src.gaengine.progress import check_cancelled, report_progress, set_progress_context
-from src.gaengine.ga_config import GAConfig, REBALANCE_FITNESS_PARAMETERS
+from src.gaengine.ga_config import GAConfig, REBALANCE_FITNESS_PARAMETERS, RiskProfile
 from src.gaengine.profile_policy import ProfileConstraintError
 from src.gaengine.rebalancer import (
     compute_nav,
@@ -1140,6 +1140,15 @@ def generate_new_portfolio(
         raise MarketDataUnavailableError("Harga kandidat GA tidak valid untuk eksekusi.")
 
     # 2. Konfigurasi GA mengikuti profil & modal dari payload request
+    fitness_parameters = dict(REBALANCE_FITNESS_PARAMETERS) if getattr(request, 'rebalance', False) else {}
+    if hybrid_fitness:
+        fitness_parameters["sharpe_clip_scale"] = 4.0
+        if composition_v2:
+            # Profile-specific candidates from the long-horizon fitness study.
+            if RiskProfile.from_name(request.risk_profile) is RiskProfile.CONSERVATIVE:
+                fitness_parameters["momentum_bonus"] = 0.15
+            else:
+                fitness_parameters.update(fundamental_bonus=1.0, turnover_penalty_beta=0.2)
     config = GAConfig(
         population_size=200,        # jumlah kromosom
         generations=500,            # jumlah generasi evolusi
@@ -1167,7 +1176,7 @@ def generate_new_portfolio(
         allow_cash=exposure_limit is not None and exposure_limit < 1.0,
         min_exposure=exposure_limit if exposure_limit is not None and exposure_limit < 1.0 else 0.4,
         max_exposure=exposure_limit if exposure_limit is not None and exposure_limit < 1.0 else 1.0,
-        **(REBALANCE_FITNESS_PARAMETERS if getattr(request, 'rebalance', False) else {}),
+        **fitness_parameters,
     )
 
     if config.is_rebalance:
@@ -1194,6 +1203,8 @@ def generate_new_portfolio(
             config = configure_conservative_rebalance(config, regime["status"])
         solution, history = run_profile_v2(config)
         engine = SimpleNamespace(history=history)
+        if history and isinstance(history[0], dict) and history[0].get("profile_operator"):
+            rebalance_diagnostics = {"profile_operator": history[0]["profile_operator"]}
     elif guarded:
         from src.gaengine.guarded_rebalance import GuardedRebalance
         engine = GuardedRebalance(config)

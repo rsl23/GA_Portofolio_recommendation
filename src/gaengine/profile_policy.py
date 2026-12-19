@@ -64,6 +64,9 @@ class ProfileFeatures:
         self.stock_vols = np.sqrt(np.maximum(np.diag(self.covariance), 0))
         self.groups = [np.array([i for i,s in enumerate(self.sectors) if s == sector])
                        for sector in sorted(set(self.sectors))]
+        self.sector_ids = np.empty(data.n_stocks, dtype=int)
+        for index, group in enumerate(self.groups):
+            self.sector_ids[group] = index
 
 
 def policy_for(config):
@@ -126,33 +129,40 @@ def validate_execution(config, lots, prices_per_lot):
     return result
 
 
-def _project(weights, core, groups, p):
+def _project(weights, core, groups, p, margin=.005):
     """Bounded heuristic projection. Final discrete validation is authoritative."""
     w = np.maximum(weights, 1e-8).copy()
     w /= w.sum()
-    cap = p.max_stock_weight - .005
-    sector_cap = p.max_sector_weight - .005
-    minimum = min(1., p.min_core_weight + (.01 if p.min_core_weight else 0))
+    cap = p.max_stock_weight - margin
+    sector_cap = p.max_sector_weight - margin
+    minimum = min(1., p.min_core_weight + (2 * margin if p.min_core_weight else 0))
+    noncore = ~core
+    has_core = core.any()
     for _ in range(16):
         w = np.minimum(w, cap)
         for g in groups:
-            if w[g].sum() > sector_cap:
-                w[g] *= sector_cap/w[g].sum()
+            group_weight = w[g].sum()
+            if group_weight > sector_cap:
+                w[g] *= sector_cap/group_weight
         deficit = max(0., minimum-w[core].sum())
-        if deficit > 0 and core.any():
+        if deficit > 0 and has_core:
             room = np.where(core, np.maximum(cap-w,0),0)
-            if room.sum() > 0:
-                add = min(deficit,room.sum(),w[~core].sum())
-                w[~core] *= max(0.,1-add/max(w[~core].sum(),1e-12))
-                w += add*room/room.sum()
+            room_total = room.sum()
+            if room_total > 0:
+                noncore_weight = w[noncore].sum()
+                add = min(deficit,room_total,noncore_weight)
+                w[noncore] *= max(0.,1-add/max(noncore_weight,1e-12))
+                w += add*room/room_total
         gap = 1-w.sum()
         if gap > 1e-10:
             room = np.maximum(cap-w,0)
             for g in groups:
-                if room[g].sum() > 0:
-                    room[g] *= min(1.,max(0.,sector_cap-w[g].sum())/room[g].sum())
-            if room.sum() > 0:
-                w += min(gap,room.sum()) * room/room.sum()
+                group_room = room[g].sum()
+                if group_room > 0:
+                    room[g] *= min(1.,max(0.,sector_cap-w[g].sum())/group_room)
+            room_total = room.sum()
+            if room_total > 0:
+                w += min(gap,room_total) * room/room_total
         if w.sum() > 1+1e-10:
             w /= w.sum()
         if (abs(w.sum()-1)<1e-9 and w.max()<=cap+1e-9

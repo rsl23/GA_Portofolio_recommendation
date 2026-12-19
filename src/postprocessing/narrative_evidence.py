@@ -14,6 +14,7 @@ def _finite(value):
 
 COMPONENT_LABELS = {
     "sharpe_ratio": "Sharpe penilaian",
+    "sortino_ratio": "Sortino penilaian",
     "penalti_max_drawdown": "penalti risiko historis",
     "penalti_bukti_hilang": "penalti kekurangan bukti stress",
     "penalti_korelasi": "penalti korelasi absolut antar saham",
@@ -42,7 +43,7 @@ def fitness_breakdown(candidate, config):
         return result
 
     terms = {
-        "sharpe_ratio": candidate.score_sharpe,
+        f"{config.fitness_ratio}_ratio": config.sharpe_weight * candidate.risk_adjusted_fitness_value,
         "penalti_max_drawdown": -config.lambda_mdd * candidate.risk_component,
         "penalti_bukti_hilang": -candidate.market_stress_missing_penalty,
         "penalti_korelasi": -config.correlation_penalty * candidate.avg_correlation,
@@ -73,6 +74,7 @@ def fitness_breakdown(candidate, config):
             "lambda_mdd": config.lambda_mdd,
             "gamma_korelasi": config.correlation_penalty,
             "alpha_fundamental": config.fundamental_bonus,
+            "bobot_sharpe": config.sharpe_weight,
         })
     return result
 
@@ -96,6 +98,15 @@ def _score_sharpe(candidate, config, allocations):
     volatility = float(daily.std() * math.sqrt(252.0))
     return {
         "nilai": _finite(candidate.score_sharpe),
+        "nilai_untuk_fitness": (_finite(candidate.sharpe_fitness_value)
+                                if config.fitness_ratio == "sharpe" else None),
+        "rasio_fitness": config.fitness_ratio,
+        "sortino_penilaian": _finite(getattr(candidate, "score_sortino", None)),
+        "skala_sortino_atan": config.sortino_atan_scale,
+        "skala_sortino_clip": config.sortino_clip_scale,
+        "skala_tanh": config.sharpe_tanh_scale,
+        "skala_atan": config.sharpe_atan_scale,
+        "skala_clip": config.sharpe_clip_scale,
         "basis": ("keranjang saham" if basket else
                   "seluruh modal dengan ambang bebas risiko disesuaikan ke dana saham" if cash_adjusted else
                   "seluruh modal dengan ambang bebas risiko penuh"),
